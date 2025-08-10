@@ -1,0 +1,68 @@
+# ───────── Általános Python ─────────
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Build/packaging
+build/
+dist/
+.eggs/
+*.egg-info/
+
+# Teszt / lint cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Virtuális környezetek
+.venv/
+venv/
+env/
+.conda/
+
+# Logok / ideiglenes fájlok
+*.log
+*.tmp
+*.swp
+*.swo
+
+# OS szemét
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.code-workspace
+
+# Környezeti változók
+.env
+.env.*
+**/.env
+**/.env.*
+
+# ───────── Modellek MINDENHOL ─────────
+**/models/**
+*.pth
+*.safetensors
+*.ckpt
+*.pt
+*.bin
+*.onnx
+*.tflite
+
+# ───────── Futás közbeni kimenetek / munkakönyvtárak ─────────
+**/sessions/**
+**/outputs/**
+**/mask/**
+
+# ───────── Speciális rejtett mappák ─────────
+# Bármely ".files" könyvtár (top-level és mélyebb szinteken is)
+.files/
+**/.files/**
+
+# ───────── Egyebek (Docker, adatok) ─────────
+data/
+

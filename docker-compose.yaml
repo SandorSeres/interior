@@ -1,0 +1,48 @@
+version: '3.8'
+
+services:
+  chainlit:
+    build: ./chainlit_app    # Innen veszi az új Dockerfile-t
+    container_name: chainlit
+    working_dir: /app
+    volumes:
+      - ./chainlit_app:/app
+    ports:
+      - "8000:8000"
+    environment:
+      # A Stable-Diffusion-WebUI API-címe a másik szolgáltatás DNS-nevén keresztül
+      - SD_API_URL=http://stable-diffusion-webui:7860
+      - CUDA_VISIBLE_DEVICES=        # üres = GPU elrejtése
+    depends_on:
+      - stable-diffusion-webui
+    networks:
+      - sdnet
+    command: >
+      sh -c "
+        pip install --upgrade pip &&
+        pip install chainlit requests &&
+        chainlit run app.py --host 0.0.0.0 --port 8000
+      "
+
+  stable-diffusion-webui:
+    build: ./automatic1111
+    container_name: stable-diffusion-webui
+    ports:
+      - "7860:7860"
+    shm_size: '1gb'
+    volumes:
+      - ./models:/models
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      - PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128
+      - COMMANDLINE_ARGS=--medvram --opt-sdp-no-mem-attention --opt-sub-quad-attention --opt-channelslast --xformers --api --listen --skip-torch-cuda-test --ckpt sd-v1-5-inpainting.ckpt
+    networks:
+      - sdnet
+    restart: unless-stopped
+
+networks:
+  sdnet:
+    driver: bridge
+

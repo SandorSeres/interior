@@ -1,0 +1,508 @@
+# File: chainlit_app/app.py
+"""
+Interior Designer AI – Chainlit alkalmazás (TELJES, RÉSZLETES VERZIÓ)
+
+Fő funkciók:
+- Per-session fájlkezelés (sessions/<sid>/input|furnitures|mask|outputs)
+- TTL takarítás: 2 óra inaktivitás után automatikus törlés
+- Fájlfeltöltés kezelése (message.elements és/vagy cl.user_session.files)
+- SAM (Segment Anything) maszkkészítés session-útvonalakkal
+- Inpainting (bútor-eltávolítás) explicit input/mask/output útvonalakkal
+- HU ➜ EN promptfordítás OpenAI-val (gpt-4o-mini)
+- Stable Diffusion txt2img session-outputs mappába
+- Stílusválasztás, szavazás, módosítási kör
+
+Követelmények:
+- .env: OPENAI_API_KEY, SD_API_URL (ha nem localhost), opcionálisan SAM_CHECKPOINT
+- styles.json: lehet sima lista ["Scandinavian", ...] vagy lista objektumokkal [{"name": "Scandinavian"}, ...]
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+
+import chainlit as cl
+from chainlit import File
+from dotenv import load_dotenv
+from openai import OpenAI
+
+# ---- Projekt modulok ---------------------------------------------------------
+from sd_client import generate_image, remove_furniture_with_inpainting
+from sam_segment import run_sam_segmentation
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Konfiguráció és OpenAI kliens
+# ──────────────────────────────────────────────────────────────────────────────
+load_dotenv()
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise ValueError("Please set the OPENAI_API_KEY environment variable in your .env!")
+
+# OpenAI kliens (a kulcsot az env-ből veszi)
+_oai_client = OpenAI()
+
+# Session mappák és TTL
+SESSION_TTL_SECONDS: int = 2 * 60 * 60  # 2 óra
+SESSIONS_ROOT: Path = Path("sessions")
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Stílusok betöltése (rugalmas formátum támogatása)
+# ──────────────────────────────────────────────────────────────────────────────
+with open("./styles.json", "r", encoding="utf-8") as f:
+    _styles_raw = json.load(f)
+
+if isinstance(_styles_raw, list):
+    if _styles_raw and isinstance(_styles_raw[0], dict):
+        STYLES: List[str] = [str(s.get("name", str(s))) for s in _styles_raw]
+    else:
+        STYLES = [str(s) for s in _styles_raw]
+else:
+    STYLES = [str(_styles_raw)]
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Segédfüggvények
+# ──────────────────────────────────────────────────────────────────────────────
+def _slug(s: str) -> str:
+    """Egyszerű fájlnév-barát slug."""
+    s = (s or "").strip()
+    return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in s)[:64]
+
+
+async def translate_to_en(text: str) -> str:
+    """
+    HU ➜ EN fordítás képgenerálási promptokhoz. Hiba esetén visszaadja a HU szöveget.
+    (Szálban hívjuk az OpenAI, hogy ne blokkoljon.)
+    """
+    try:
+        resp = await asyncio.to_thread(
+            _oai_client.chat.completions.create,
+            model="gpt-4o-mini",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a precise translator. Translate from Hungarian to concise, "
+                        "fluent English suitable for image generation prompts. Keep style terms; "
+                        "omit preambles; return only the translation."
+                    ),
+                },
+                {"role": "user", "content": text},
+            ],
+            temperature=0.2,
+        )
+        return (resp.choices[0].message.content or "").strip()
+    except Exception:
+        return text
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Session-állapot és útvonalak
+# ──────────────────────────────────────────────────────────────────────────────
+DEFAULT_STATE: Dict[str, Any] = {
+    "sid": None,
+    "image_uploaded": False,
+    "furnitures": [],          # list[str] – session-abszolút fájlutak
+    "room_type": None,
+    "keep_furniture": None,
+    "colors": None,
+    "needs": None,
+    "style": [],               # list[str]
+    "selected_style": None,
+    "mod_pending": False,
+    "modification_note": None,
+    "clean_image": None,       # inpaintingelt szoba (opcionális)
+}
+
+def get_state() -> Dict[str, Any]:
+    data = cl.user_session.get("user_data")
+    if data is None:
+        data = DEFAULT_STATE.copy()
+        cl.user_session.set("user_data", data)
+    return data
+
+def set_state(data: Dict[str, Any]) -> None:
+    cl.user_session.set("user_data", data)
+
+def _ensure_session_dirs(sid: str) -> Dict[str, Path]:
+    """
+    Létrehozza a session könyvtárstruktúrát:
+    sessions/<sid>/{input,furnitures,mask,outputs}
+    """
+    base = SESSIONS_ROOT / sid
+    paths: Dict[str, Path] = {
+        "base": base,
+        "input_dir": base / "input",
+        "furn_dir": base / "furnitures",
+        "mask_dir": base / "mask",
+        "out_dir": base / "outputs",
+        "heartbeat": base / ".heartbeat",
+    }
+    for key, p in paths.items():
+        if key != "heartbeat":
+            p.mkdir(parents=True, exist_ok=True)
+    paths["heartbeat"].touch(exist_ok=True)
+    return paths
+
+def get_paths() -> Dict[str, Path]:
+    data = get_state()
+    sid = data.get("sid")
+    if not sid:
+        sid = uuid4().hex
+        data["sid"] = sid
+        set_state(data)
+    return _ensure_session_dirs(sid)
+
+def touch_ttl(paths: Dict[str, Path]) -> None:
+    """Aktivitás jelzése: frissítjük a heartbeat mtime-ját."""
+    hb: Path = paths["heartbeat"]
+    hb.parent.mkdir(parents=True, exist_ok=True)
+    hb.touch(exist_ok=True)
+
+async def _cleanup_when_expired(base_dir: Path) -> None:
+    """
+    Háttér takarító: 60 mp-enként ellenőrzi a heartbeat-ot,
+    és ha 2 óránál régebbi, törli a session mappát.
+    """
+    hb = base_dir / ".heartbeat"
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if not hb.exists():
+                shutil.rmtree(base_dir, ignore_errors=True)
+                return
+            age = time.time() - hb.stat().st_mtime
+            if age > SESSION_TTL_SECONDS:
+                shutil.rmtree(base_dir, ignore_errors=True)
+                return
+        except Exception:
+            # Ha bármi gond van, legközelebb újra próbáljuk
+            continue
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Chat lifecycle
+# ──────────────────────────────────────────────────────────────────────────────
+@cl.on_chat_start
+async def on_start() -> None:
+    """Új chat: session-állapot és könyvtárak előkészítése, TTL takarító indítása."""
+    data = DEFAULT_STATE.copy()
+    data["sid"] = uuid4().hex
+    set_state(data)
+
+    paths = get_paths()
+    touch_ttl(paths)
+
+    # Indítjuk a session-specifikus takarítót
+    asyncio.create_task(_cleanup_when_expired(paths["base"]))
+
+    await cl.Message(
+        content="👋 Üdv! Tölts fel egy szobaképet (jpg/png), vagy írd le, miben segíthetek."
+    ).send()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Üzenetkezelő
+# ──────────────────────────────────────────────────────────────────────────────
+@cl.on_message
+async def main(message: cl.Message) -> None:
+    """
+    Fő üzenetkezelő:
+    - Fájlfeltöltések feldolgozása (első: input kép, továbbiak: bútordarabok)
+    - Szöveges beviteli lépések (szoba funkció, megtartandó bútorok, színek, igények)
+    - Stílusválasztó action-ök kiküldése
+    """
+    data = get_state()
+    paths = get_paths()
+    touch_ttl(paths)
+
+    # Robust: ha message.content None, ne dőljön el
+    text = (message.content or "").strip()
+
+    # ---- Fájlfeltöltések kezelése -------------------------------------------
+    # 1) message.elements-ben érkezett File-ok
+    elements = getattr(message, "elements", []) or []
+    file_elements: List[File] = [el for el in elements if isinstance(el, File)]
+
+    # 2) Egyes Chainlit verziókban cl.user_session.files is használatos
+    # (csak ha a saját setupod így adja át a fájlokat)
+    session_files = getattr(cl.user_session, "files", None)
+    if session_files:
+        # session_files lehet list[str] vagy list[File]-szerű objektum
+        for sf in session_files:
+            if isinstance(sf, File):
+                file_elements.append(sf)
+            else:
+                # próbáljuk kinyerni az utat
+                path = getattr(sf, "path", None) or (sf if isinstance(sf, str) else None)
+                if path:
+                    file_elements.append(File(name=os.path.basename(path), path=path))
+
+    if file_elements:
+        for el in file_elements:
+            src = Path(el.path)
+            if not src.exists():
+                # Ha ideiglenes fájl már nincs meg, ugorjuk
+                continue
+
+            # Első feltöltött kép: szobakép
+            if not data.get("image_uploaded"):
+                ext = (src.suffix.lower() or ".jpg")[:8]
+                dest = paths["input_dir"] / f"input{ext or '.jpg'}"
+                shutil.copy(src, dest)
+                data["image_uploaded"] = True
+                data["furnitures"] = []
+                set_state(data)
+                await cl.Message(content="✅ Szobakép feltöltve. Mi a szoba funkciója?").send()
+                return
+            else:
+                # További feltöltések: opcionális bútordarabok
+                idx = len(data["furnitures"]) + 1
+                ext = (src.suffix.lower() or ".png")[:8]
+                dest = paths["furn_dir"] / f"furniture_{idx}{ext or '.png'}"
+                shutil.copy(src, dest)
+                data["furnitures"].append(str(dest))
+                set_state(data)
+                await cl.Message(
+                    content=(
+                        f"🪑 Bútordarab feltöltve: {dest.name}. "
+                        "Tölts fel még bútorokat, vagy írd be 'kész' a folytatáshoz."
+                    )
+                ).send()
+                return
+
+    # ---- „kész” kulcsszó a bútortöltés lezárására ---------------------------
+    if data.get("image_uploaded") and text.lower() == "kész":
+        await cl.Message(content="🔄 Folytassuk a tervezést! Mi a szoba funkciója?").send()
+        return
+
+    # ---- Szoba funkciója -----------------------------------------------------
+    if not data.get("room_type"):
+        if not text:
+            await cl.Message(content="ℹ️ Kérlek, írd le a szoba funkcióját (pl. nappali, háló).").send()
+            return
+        data["room_type"] = text
+        set_state(data)
+        await cl.Message(
+            content="🪑 Van olyan bútor, amit meg kell tartani? (vagy folytasd a bútorfeltöltéssel)"
+        ).send()
+        return
+
+    # ---- Megtartandó bútorok -------------------------------------------------
+    if not data.get("keep_furniture"):
+        data["keep_furniture"] = text
+        set_state(data)
+        await cl.Message(content="🎨 Milyen színeket kedvelsz vagy kerülnél?").send()
+        return
+
+    # ---- Színpreferenciák ----------------------------------------------------
+    if not data.get("colors"):
+        data["colors"] = text
+        set_state(data)
+        await cl.Message(content="💡 Szükséged van extra tárolóra, ülőhelyre vagy világításra?").send()
+        return
+
+    # ---- Egyéb igények -------------------------------------------------------
+    if not data.get("needs"):
+        data["needs"] = text
+        set_state(data)
+        # Stílusválasztó action-ök
+        style_actions = [
+            cl.Action(name="style_add", label=s, payload={"style": s}) for s in STYLES
+        ] + [
+            cl.Action(name="style_done", label="Kész", payload={})
+        ]
+        await cl.Message(
+            content=(
+                "🎭 Milyen stílus(oka)t szeretnél kipróbálni? "
+                "Kattints a stílusokra, majd a 'Kész'-re."
+            ),
+            actions=style_actions,
+        ).send()
+        return
+
+    # ---- Módosítási jegyzet --------------------------------------------------
+    if data.get("mod_pending"):
+        note = text
+        data["modification_note"] = note
+        data["mod_pending"] = False
+        set_state(data)
+        await cl.Message(content=f"📌 Jegyeztem a módosítást: '{note}'").send()
+        return
+
+    # Ha egyik ág sem talál, segítsünk
+    await cl.Message(content="ℹ️ Tölts fel képet vagy válassz stílust a továbblépéshez.").send()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Action callback-ek
+# ──────────────────────────────────────────────────────────────────────────────
+@cl.action_callback("style_add")
+async def style_add(action: cl.Action) -> None:
+    """
+    Stílus hozzáadása a kiválasztott listához, visszajelzés és újabb opciók kiküldése.
+    """
+    data = get_state()
+    paths = get_paths()
+    touch_ttl(paths)
+
+    sel = action.payload.get("style")
+    if sel and sel not in data["style"]:
+        data["style"].append(sel)
+        set_state(data)
+
+    remaining = [s for s in STYLES if s not in data["style"]]
+    style_actions = [
+        cl.Action(name="style_add", label=s, payload={"style": s}) for s in remaining
+    ] + [cl.Action(name="style_done", label="Kész", payload={})]
+
+    await cl.Message(
+        content=f"✅ Hozzáadva: {sel}. Válassz tovább, vagy kattints a 'Kész'-re.",
+        actions=style_actions,
+    ).send()
+
+
+@cl.action_callback("style_done")
+async def style_done(action: cl.Action) -> None:
+    """
+    A stílusválasztás lezárása:
+    - SAM maszkolás
+    - Inpainting a maszkra
+    - Stílusonként képgenerálás (HU → EN fordítás után)
+    """
+    data = get_state()
+    paths = get_paths()
+    touch_ttl(paths)
+
+    if not data.get("style"):
+        await cl.Message(content="⚠️ Nem választottál stílust. Kérlek jelölj ki legalább egyet!").send()
+        return
+
+    # Ellenőrzés: van-e input kép
+    input_candidates = sorted(Path(paths["input_dir"]).glob("input.*"))
+    if not input_candidates:
+        await cl.Message(content="⚠️ Nem találom az input képet. Kérlek tölts fel egy szobaképet!").send()
+        return
+    input_path = input_candidates[0]
+    mask_path = Path(paths["mask_dir"]) / "mask.png"
+    clean_path = Path(paths["input_dir"]) / "input_clean.png"  # ide mentjük az inpaintingelt képet
+
+    await cl.Message(content="🔄 Bútor-eltávolítás és inpainting...").send()
+
+    # 1) SAM: maszk generálás a session könyvtárban
+    try:
+        await asyncio.to_thread(
+            run_sam_segmentation,
+            image_path=str(input_path),
+            mask_output=str(mask_path)
+        )
+    except Exception as e:
+        await cl.Message(content=f"❌ Hiba a SAM futtatásakor: {e}").send()
+        return
+
+    # 2) Inpainting: explicit session-útvonalakkal (NINCS chdir)
+    try:
+        await cl.Message(content="🧽 Inpainting fut...").send()
+        await asyncio.to_thread(
+            remove_furniture_with_inpainting,
+            str(input_path),
+            str(mask_path),
+            str(clean_path),
+        )
+    except Exception as e:
+        await cl.Message(content=f"❌ Hiba az inpainting során: {e}").send()
+        return
+
+    # opcionálisan elmentjük state-be a tisztított képet
+    data["clean_image"] = str(clean_path)
+    set_state(data)
+
+    await cl.Message(content="✅ Bútormentes szoba kész! Generálom a terveket...").send()
+
+    # 3) Képgenerálás stílusonként – közvetlenül a session outputs/ mappába írunk
+    results: List[cl.Image] = []
+    for style in data["style"]:
+        touch_ttl(paths)
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        furn_names = [Path(p).name for p in data.get("furnitures", [])]
+        prompt_hu = (
+            f"Szoba újratervezése. Típus: {data.get('room_type','')}, "
+            f"Stílus: {style}, Színek: {data.get('colors','')}, "
+            f"Megtartandó: {data.get('keep_furniture','')}, Igények: {data.get('needs','')}. "
+            f"Használja a feltöltött bútorokat: {', '.join(furn_names)}."
+        )
+
+        # Átláthatóság: megmutatjuk a magyar promptot
+        await cl.Message(content=prompt_hu).send()
+
+        # Fordítás angolra SD-hez
+        prompt_en = await translate_to_en(prompt_hu)
+
+        # TXT2IMG – ide írjuk: sessions/<sid>/outputs/
+        try:
+            out_path = await asyncio.to_thread(
+                generate_image,
+                prompt_en,
+                style,
+                str(paths["out_dir"]),   # <-- ide ment közvetlenül
+            )
+        except Exception as e:
+            await cl.Message(content=f"❌ Hiba a képgenerálásnál ({style}): {e}").send()
+            continue
+
+        await cl.Message(content="✅ Kész a kép").send()
+        results.append(cl.Image(name=Path(out_path).name, path=str(out_path), display="inline"))
+
+    if results:
+        await cl.Message(content="🎨 Elkészültek a látványtervek!", elements=results).send()
+        vote_actions = [cl.Action(name="style_vote", label=s, payload={"style": s}) for s in data["style"]]
+        await cl.Message(content="🖼️ Melyik tetszik a legjobban?", actions=vote_actions).send()
+    else:
+        await cl.Message(content="⚠️ Nem sikerült képeket generálni. Próbáld meg újra kicsit később!").send()
+
+
+@cl.action_callback("style_vote")
+async def style_vote(action: cl.Action) -> None:
+    """Kiválasztott stílus rögzítése, módosítási kör felajánlása."""
+    data = get_state()
+    paths = get_paths()
+    touch_ttl(paths)
+
+    sel = action.payload.get("style")
+    data["selected_style"] = sel
+    set_state(data)
+    await cl.Message(content=f"👍 A '{sel}' stílust választottad!").send()
+
+    await cl.Message(
+        content="Szeretnél módosítást ezen a terven?",
+        actions=[
+            cl.Action(name="mod_request", label="Nem, így jó", payload={"mod": "no"}),
+            cl.Action(name="mod_request", label="Igen, módosítást kérek", payload={"mod": "yes"}),
+        ],
+    ).send()
+
+
+@cl.action_callback("mod_request")
+async def mod_request(action: cl.Action) -> None:
+    """Módosítási kérés bekérése vagy zárás."""
+    data = get_state()
+    paths = get_paths()
+    touch_ttl(paths)
+
+    if action.payload.get("mod") == "no":
+        await cl.Message(content="🎉 Rendben! A képek a session 'outputs/' mappájában vannak.").send()
+    else:
+        data["mod_pending"] = True
+        set_state(data)
+        await cl.Message(content="✏️ Írd le, mit szeretnél módosítani!").send()
+
