@@ -43,6 +43,8 @@ from sam_segment import run_sam_segmentation
 # Konfiguráció és OpenAI kliens
 # ──────────────────────────────────────────────────────────────────────────────
 load_dotenv()
+USE_MASKLESS_CLEANUP = True
+#USE_MASKLESS_CLEANUP = os.getenv("ROOM_CLEAN_MASKLESS", "0").lower() in ("1","true","yes","on")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 if not OPENAI_API_KEY:
@@ -443,97 +445,167 @@ async def style_done(action: cl.Action) -> None:
         await cl.Message(content="⚠️ Nem választottál stílust. Kérlek jelölj ki legalább egyet!").send()
         return
 
+    # 1) Ellenőrizzük az input képet
     input_candidates = sorted(Path(paths["input_dir"]).glob("input.*"))
     if not input_candidates:
         await cl.Message(content="⚠️ Nem találom az input képet. Kérlek tölts fel egy szobaképet!").send()
         return
     input_path = input_candidates[0]
-    mask_path = Path(paths["mask_dir"]) / "mask.png"
+    mask_path = Path(paths["mask_dir"]) / "mask.png"  # csak a maszkos ághoz kell
     clean_path = Path(paths["input_dir"]) / "input_clean.png"
+    refined_path = Path(paths["input_dir"]) / "input_clean_refined.png"
 
-    await cl.Message(content="🔄 Bútor-eltávolítás és inpainting...").send()
+    # 2) Szobatisztítás kétféleképp
+    if USE_MASKLESS_CLEANUP:
+        # ── Maszk nélküli takarítás (img2img + negatív promptok + ControlNet, ha van) ──
+        await cl.Message(content="🧹 Maszk nélküli tisztítás (img2img, negatív promptok)...").send()
+        try:
+            from sd_client import clean_room_prompt_only
+            await asyncio.to_thread(
+                clean_room_prompt_only,
+                str(input_path),
+                str(clean_path),
+                denoising_strength=0.70,   # 0.65–0.80: erősebb tisztítás → több bútor tűnik el
+                use_controlnet=True,
+                use_canny=True,
+                use_depth=False,           # akkor kapcsold be, ha van depth modelled
+                keep_windows=True,
+                keep_doors=True,
+            )
+        except Exception as e:
+            await cl.Message(content=f"❌ Maszk nélküli tisztítás meghiúsult: {e}").send()
+            return
+    else:
+        # ── SAM + inpainting ──
+        await cl.Message(content="🔄 Bútor-eltávolítás és inpainting...").send()
+        try:
+            await asyncio.to_thread(
+                run_sam_segmentation,
+                image_path=str(input_path),
+                mask_output=str(mask_path),
+            )
+        except Exception as e:
+            await cl.Message(content=f"❌ Hiba a SAM futtatásakor: {e}").send()
+            return
 
-    try:
-        await asyncio.to_thread(
-            run_sam_segmentation,
-            image_path=str(input_path),
-            mask_output=str(mask_path),
-        )
-    except Exception as e:
-        await cl.Message(content=f"❌ Hiba a SAM futtatásakor: {e}").send()
-        return
-
-    try:
-        await cl.Message(content="🧽 Inpainting fut...").send()
-        await asyncio.to_thread(
-            remove_furniture_with_inpainting,
-            str(input_path),
-            str(mask_path),
-            str(clean_path),
-        )
-    except Exception as e:
-        await cl.Message(content=f"❌ Hiba az inpainting során: {e}").send()
-        return
+        try:
+            await cl.Message(content="🧽 Inpainting fut...").send()
+            await asyncio.to_thread(
+                remove_furniture_with_inpainting,
+                str(input_path),
+                str(mask_path),
+                str(clean_path),
+            )
+        except Exception as e:
+            await cl.Message(content=f"❌ Hiba az inpainting során: {e}").send()
+            return
 
     data["clean_image"] = str(clean_path)
     set_state(data)
 
-    await cl.Message(content="✅ Bútormentes szoba kész! Generálom a terveket...").send()
+    # 3) Felületfinomítás (fal/ablak/padló kisimítása)
+    await cl.Message(content="🧼 Felületek finomítása...").send()
+    staged_base: Path = clean_path
+    try:
+        from sd_client import refine_room_surfaces
+        await asyncio.to_thread(
+            refine_room_surfaces,
+            str(clean_path),
+            str(refined_path),
+            # steps=22, cfg_scale=5.5, denoising_strength=0.30  # finomhangolható
+        )
+        staged_base = refined_path
+    except Exception as e:
+        await cl.Message(content=f"⚠️ Felületfinomítás kihagyva: {e}").send()
+        staged_base = clean_path  # fallback
 
+    # 4) Bútorok rákomponálása (ha vannak)
+    staged_path: Path = staged_base
+    try:
+        from sd_client import compose_with_furniture
+        if data.get("furnitures"):
+            staged_path = Path(
+                compose_with_furniture(
+                    base_image_path=str(staged_base),
+                    furniture_paths=data["furnitures"],
+                    placements=None,      # ide adhatsz [(x,y,w,h), ...] listát, ha kell
+                    remove_bg=True,       # ha van rembg, levágja a hátteret
+                    out_path=str(Path(paths["input_dir"]) / "staged.png"),
+                )
+            )
+            await cl.Message(content="🧩 A feltöltött bútorokat ráhelyeztem a szobára.").send()
+    except Exception as e:
+        await cl.Message(content=f"⚠️ Bútor-kompozit kihagyva: {e}").send()
+        staged_path = staged_base  # fallback
+
+    await cl.Message(content="✅ Alapkép kész! Generálom a stílusvariációkat...").send()
+
+    # 5) Képgenerálás stílusonként – IMG2IMG a staged képpel
     results: List[cl.Image] = []
-    for style in data["style"]:
+
+    have_furn_imgs = bool(data.get("furnitures"))
+    base_for_gen = str(staged_path if have_furn_imgs else staged_base)
+
+    for st in list(data["style"]):
         touch_ttl(paths)
 
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         furn_names = [Path(p).name for p in data.get("furnitures", [])]
-        prompt_hu = (
-            f"Szoba újratervezése. Típus: {data.get('room_type','')}, "
-            f"Stílus: {style}, Színek: {data.get('colors','')}, "
-            f"Megtartandó: {data.get('keep_furniture','')}, Igények: {data.get('needs','')}. "
-            f"Használja a feltöltött bútorokat: {', '.join(furn_names)}."
-        )
-        await cl.Message(content=prompt_hu).send()
 
+        if have_furn_imgs:
+            # ── Van rákomponált bútor: finom harmonizálás ──
+            denoise = 0.38
+            prompt_hu = (
+                f"{data.get('room_type','').capitalize()} finom harmonizálása "
+                f"{st} stílusban. Tartsd meg a már ráhelyezett bútorokat "
+                f"({', '.join(furn_names) or 'feltöltött bútorok'}), "
+                f"igazítsd össze a színeket/anyagokat: {data.get('colors','')}. "
+                f"Világítás: {data.get('needs','') or 'kiegyensúlyozott, természetes és kiegészítő fények'}."
+            )
+            negative_en = (
+                "remove strange artifacts, no extra windows, no extra doors, "
+                "no over-smoothing, no text, no watermark"
+            )
+        else:
+            # ── Nincs bútor: teljes berendezés kérése ──
+            denoise = 0.68  # ha még mindig üres: 0.72–0.75
+            prompt_hu = (
+                f"Teljes berendezés {data.get('room_type','szoba')} számára "
+                f"{st} stílusban. Legyen kanapé/ágy (helyzettől függően), "
+                f"asztal/éjjeliszekrény, tároló (komód/szekrény/polc), "
+                f"szőnyeg, kiegészítők (lámpa, növény, fali dekor), "
+                f"kényelmes elrendezés és átjárhatóság. Preferált színek: {data.get('colors','')}. "
+                "Ne legyen túlzsúfolt!"
+                f"Külön igények: {data.get('needs','') or 'praktikus tárolás és jó világítás'}."
+            )
+            negative_en = (
+                "empty room, no furniture, extra windows, extra doors, "
+                "warped geometry, distorted walls, text, watermark"
+            )
+
+        # átláthatóság kedvéért megmutatjuk a HU promptot
+        await cl.Message(content=prompt_hu).send()
         prompt_en = await translate_to_en(prompt_hu)
 
-        # Képgenerálás stílusonként – közvetlenül a session outputs/ mappába írunk
-        results: List[cl.Image] = []
-        for style in data["style"]:
-            touch_ttl(paths)
-
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            furn_names = [Path(p).name for p in data.get("furnitures", [])]
-            prompt_hu = (
-                f"Szoba újratervezése. Típus: {data.get('room_type','')}, "
-                f"Stílus: {style}, Színek: {data.get('colors','')}, "
-                f"Megtartandó: {data.get('keep_furniture','')}, Igények: {data.get('needs','')}. "
-                f"Használja a feltöltött bútorokat: {', '.join(furn_names)}."
+        try:
+            out_path = await asyncio.to_thread(
+                generate_image,
+                prompt_en,
+                st,
+                str(paths["out_dir"]),
+                init_image_path=base_for_gen,
+                denoising_strength=denoise,
+                sampler_name="DPM++ 2M Karras",
+                steps=30,
+                cfg_scale=6.5,
+                negative_prompt=negative_en,
             )
-            await cl.Message(content=prompt_hu).send()
+            await cl.Message(content=f"✅ Kész: {st}").send()
+            results.append(cl.Image(name=Path(out_path).name, path=str(out_path), display="inline"))
+        except Exception as e:
+            await cl.Message(content=f"❌ Hiba a képgenerálásnál ({st}): {e}").send()
+            continue
 
-            prompt_en = await translate_to_en(prompt_hu)
-
-            try:
-                out_path = await asyncio.to_thread(
-                    generate_image,
-                    prompt_en,
-                    style,
-                    str(paths["out_dir"]),
-                    # IMG2IMG mód bekapcsolása:
-                    init_image_path=data.get("clean_image"),   # <-- EZ A LÉNYEG
-                    denoising_strength=0.55,                   # finom átalakítás
-                    # igény szerint:
-                    sampler_name="DPM++ 2M Karras",
-                    steps=28,
-                    cfg_scale=6.5,
-                )
-            except Exception as e:
-                await cl.Message(content=f"❌ Hiba a képgenerálásnál ({style}): {e}").send()
-                continue
-
-        await cl.Message(content="✅ Kész a kép").send()
-        results.append(cl.Image(name=Path(out_path).name, path=str(out_path), display="inline"))
-
+    # 6) Eredmények és szavazás
     if results:
         await cl.Message(content="🎨 Elkészültek a látványtervek!", elements=results).send()
         vote_actions = [cl.Action(name="style_vote", label=s, payload={"style": s}) for s in data["style"]]

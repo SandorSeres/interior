@@ -5,7 +5,7 @@ import base64
 import requests
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Tuple
 
 from PIL import Image
 
@@ -20,21 +20,24 @@ MAX_SIDE = int(os.getenv("IMG_MAX_SIDE", "1280"))  # img2img input downscale
 # Segédek
 # ──────────────────────────────────────────────────────────────────────────────
 def _ensure_dir(path: str | Path) -> Path:
+    """Könyvtár biztosítása."""
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     return p
 
 def _slug(s: str) -> str:
+    """Egyszerű fájlnév-barát slug."""
     s = (s or "").strip()
     return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in s)[:64]
 
 def _b64_to_bytes(s: str) -> bytes:
-    # A1111 gyakran "data:image/png;base64,...." prefixet ad
+    """data:image/png;base64,.... → bytes"""
     if "," in s:
         s = s.split(",", 1)[1]
     return base64.b64decode(s)
 
 def _downscale_if_needed(img: Image.Image, max_side: int = MAX_SIDE) -> Image.Image:
+    """Ha nagy a kép, a hosszabb oldalt max_side-ra skálázza."""
     w, h = img.size
     scale = min(1.0, max_side / max(w, h))
     if scale < 1.0:
@@ -42,9 +45,32 @@ def _downscale_if_needed(img: Image.Image, max_side: int = MAX_SIDE) -> Image.Im
     return img
 
 def _image_to_b64_png(img: Image.Image) -> str:
+    """PIL.Image → base64 PNG string."""
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+def _save_bytes_to_png(data: bytes, path: str | Path) -> str:
+    out_path = Path(path)
+    _ensure_dir(out_path.parent)
+    with open(out_path, "wb") as f:
+        f.write(data)
+    return str(out_path.resolve())
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Opcionális: háttér eltávolítás bútorképeknél (ha van rembg)
+# ──────────────────────────────────────────────────────────────────────────────
+def _try_remove_bg(img: Image.Image) -> Image.Image:
+    """
+    Próbál háttér-eltávolítást (rembg), ha nincs telepítve, változatlanul visszaadja.
+    A visszatérési kép RGBA lesz.
+    """
+    try:
+        from rembg import remove
+        out = remove(img)
+        return Image.open(io.BytesIO(out)).convert("RGBA")
+    except Exception:
+        return img.convert("RGBA")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # TXT2IMG vagy IMG2IMG (init képpel)
@@ -103,7 +129,8 @@ def generate_image(
             w = int(width)
         if height:
             h = int(height)
-        # ha width/height eltérne a base-tól, az A1111 skáláz
+        w = _nearest_multiple_of_8(w)
+        h = _nearest_multiple_of_8(h)
         init_b64 = _image_to_b64_png(base)
 
         payload = {
@@ -112,9 +139,7 @@ def generate_image(
             "height": h,
             "init_images": [init_b64],
             "denoising_strength": float(denoising_strength),
-            # tetszés szerint még:
             # "resize_mode": 0,  # Just resize
-            # "inpaint_full_res": False,
         }
 
         resp = requests.post(f"{SD_API_URL}/sdapi/v1/img2img", json=payload, timeout=timeout)
@@ -136,11 +161,7 @@ def generate_image(
         raise RuntimeError("Stable Diffusion nem adott vissza képet (images üres).")
 
     img_bytes = _b64_to_bytes(data["images"][0])
-    _ensure_dir(out_path.parent)
-    with open(out_path, "wb") as f:
-        f.write(img_bytes)
-
-    return str(out_path.resolve())
+    return _save_bytes_to_png(img_bytes, out_path)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # IMG2IMG – Inpainting (bútor-eltávolítás)
@@ -238,10 +259,277 @@ def remove_furniture_with_inpainting(
         raise RuntimeError("Inpainting (2. kör) nem adott vissza képet.")
     final_png = _b64_to_bytes(data2["images"][0])
 
-    out_path = Path(result_path)
-    _ensure_dir(out_path.parent)
-    with open(out_path, "wb") as f:
-        f.write(final_png)
+    return _save_bytes_to_png(final_png, result_path)
 
-    return str(out_path.resolve())
+# ──────────────────────────────────────────────────────────────────────────────
+# IMG2IMG – Felületfinomítás (fal/ablak/padló simítása a bútormentes képen)
+# ──────────────────────────────────────────────────────────────────────────────
+def refine_room_surfaces(
+    image_path: str,
+    out_path: str,
+    *,
+    steps: int = 22,
+    cfg_scale: float = 5.5,
+    denoising_strength: float = 0.30,
+    sampler_name: str = "DPM++ 2M Karras",
+    timeout: int = 180,
+) -> str:
+    """
+    Szerkezeti finomítás a bútormentes szobán:
+    - kis denoise, hogy a geometriát megtartsa
+    - prompt a falak/padló/nyílászárók tisztítására
+    - nincs maszk (teljes képre), de alacsony denoise miatt nem “szétmossa” a teret
+    """
+    base = Image.open(image_path).convert("RGB")
+    base = _downscale_if_needed(base, MAX_SIDE)
+    w, h = base.size
+    init_b64 = _image_to_b64_png(base)
+
+    payload = {
+        "prompt": (
+            "clean interior surfaces, smooth painted walls, even floor texture, "
+            "crisp window frames, straight lines, realistic lighting, no artifacts, no furniture"
+        ),
+        "negative_prompt": (
+            "furniture, clutter, stains, smudges, artifacts, warped lines, blur, noise, text, watermark"
+        ),
+        "seed": -1,
+        "sampler_name": sampler_name,
+        "steps": steps,
+        "cfg_scale": cfg_scale,
+        "denoising_strength": float(denoising_strength),
+        "init_images": [init_b64],
+        "width": w,
+        "height": h,
+        "batch_size": 1,
+        "n_iter": 1,
+    }
+
+    r = requests.post(f"{SD_API_URL}/sdapi/v1/img2img", json=payload, timeout=timeout)
+    r.raise_for_status()
+    data = r.json()
+    if not data.get("images"):
+        raise RuntimeError("Surface refinement did not return an image.")
+
+    img_bytes = _b64_to_bytes(data["images"][0])
+    return _save_bytes_to_png(img_bytes, out_path)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Bútorok rákomponálása a megtisztított szobaképre
+# ──────────────────────────────────────────────────────────────────────────────
+def compose_with_furniture(
+    base_image_path: str,
+    furniture_paths: List[str],
+    placements: Optional[List[Tuple[int, int, Optional[int], Optional[int]]]] = None,
+    remove_bg: bool = True,
+    out_path: Optional[str] = None,
+) -> str:
+    """
+    A tisztított szobaképre (base) ráteszi a bútorokat rétegenként, majd elmenti.
+    placements: [(x, y, w, h), ...] – ha nincs megadva, középre, arányosan skálázva helyezünk.
+    remove_bg: ha True és van rembg, eltávolítjuk a bútor háttérét.
+    """
+    base = Image.open(base_image_path).convert("RGBA")
+    bw, bh = base.size
+    canvas = base.copy()
+
+    for i, p in enumerate(furniture_paths):
+        if not os.path.exists(p):
+            continue
+        layer = Image.open(p).convert("RGBA")
+        if remove_bg:
+            layer = _try_remove_bg(layer)
+
+        lw, lh = layer.size
+        if placements and i < len(placements) and placements[i]:
+            x, y, w, h = placements[i]
+            if w and h:
+                layer = layer.resize((int(w), int(h)), Image.LANCZOS)
+        else:
+            # automata skálázás: hosszabb oldal a szoba ~35%-a
+            target_side = int(max(bw, bh) * 0.35)
+            scale = target_side / max(lw, lh)
+            layer = layer.resize((int(lw * scale), int(lh * scale)), Image.LANCZOS)
+            x = (bw - layer.size[0]) // 2
+            y = (bh - layer.size[1]) // 2
+
+        canvas.alpha_composite(layer, dest=(int(x), int(y)))
+
+    out_path = out_path or (str(Path(base_image_path).with_name("staged.png")))
+    Image.alpha_composite(Image.new("RGBA", canvas.size, (255, 255, 255, 255)), canvas).convert("RGB").save(out_path, "PNG")
+    return str(Path(out_path).resolve())
+
+def _build_controlnet_unit(input_b64: str, module: str = "canny", model: str = "control_sd15_canny",
+                           weight: float = 1.0, guidance_start: float = 0.0, guidance_end: float = 1.0):
+    return {
+        "input_image": input_b64,
+        "module": module,
+        "model": model,
+        "weight": weight,
+        "resize_mode": 1,           # Crop and Resize
+        "guidance_start": guidance_start,
+        "guidance_end": guidance_end,
+        "pixel_perfect": True,
+    }
+
+# sd_client.py – a többi import/segéd változatlan
+CONTROLNET_CANNY_MODEL = os.getenv("CONTROLNET_CANNY_MODEL", "control_sd15_canny")
+CONTROLNET_CANNY_FALLBACKS = [
+    "control_v11p_sd15_canny",
+    "control_v11f1p_sd15_canny",
+]
+
+def _nearest_multiple_of_8(x: int) -> int:
+    return max(64, (x // 8) * 8)
+
+def _post_json(url: str, payload: dict, timeout: int):
+    r = requests.post(url, json=payload, timeout=timeout)
+    # Ha 4xx/5xx, próbáljuk kiolvasni a szerver által adott hibaokot:
+    try:
+        r.raise_for_status()
+    except requests.HTTPError as e:
+        detail = ""
+        try:
+            detail = r.text
+        except Exception:
+            pass
+        raise requests.HTTPError(f"{e} | server says: {detail}") from None
+    return r
+
+def clean_room_prompt_only(
+    image_path: str,
+    out_path: str,
+    *,
+    steps: int = 30,
+    cfg_scale: float = 6.0,
+    denoising_strength: float = 0.70,
+    sampler_name: str = "DPM++ 2M Karras",
+    keep_windows: bool = True,
+    keep_doors: bool = True,
+    use_controlnet: bool = True,
+    use_canny: bool = True,
+    use_depth: bool = False,           # csak ha van depth modell
+    timeout: int = 180,
+) -> str:
+    """
+    Maszk nélküli 'szoba kiürítés' img2img-gel.
+    1) plain img2img (stabilitás) → ha ok, visszaadjuk az eredményt
+    2) ha kérted a ControlNetet: újra futtatjuk CN-nel (canny/depth) – stabil argokkal
+    """
+    base = Image.open(image_path).convert("RGB")
+    base = _downscale_if_needed(base, MAX_SIDE)
+    w, h = base.size
+    # A1111 szeret 8-cal osztható méreteket
+    w = _nearest_multiple_of_8(w)
+    h = _nearest_multiple_of_8(h)
+    base = base.resize((w, h), Image.LANCZOS)
+
+    init_b64 = _image_to_b64_png(base)
+
+    keep_bits = []
+    if keep_windows:
+        keep_bits.append("windows, window frames, glass reflections")
+    if keep_doors:
+        keep_bits.append("doors, door frames")
+    keep_text = ", ".join(keep_bits) if keep_bits else "windows, doors"
+
+    prompt = f"empty room, clean walls and floor, {keep_text}, straight lines, realistic lighting, no objects"
+    negative = (
+        "furniture, sofa, chair, table, bed, cabinet, shelf, wardrobe, tv, rug, "
+        "lamp, chandelier, cushion, pillow, plants, clutter, people, text, watermark, artifacts"
+    )
+
+    # 1) Plain IMG2IMG
+    payload_plain = {
+        "prompt": prompt,
+        "negative_prompt": negative,
+        "seed": -1,
+        "sampler_name": sampler_name,
+        "steps": steps,
+        "cfg_scale": cfg_scale,
+        "denoising_strength": float(denoising_strength),
+        "init_images": [init_b64],
+        "width": w,
+        "height": h,
+        "batch_size": 1,
+        "n_iter": 1,
+    }
+
+    try:
+        r = _post_json(f"{SD_API_URL}/sdapi/v1/img2img", payload_plain, timeout)
+        data = r.json()
+        if data.get("images"):
+            img_bytes = _b64_to_bytes(data["images"][0])
+            return _save_bytes_to_png(img_bytes, out_path)
+    except requests.HTTPError as e:
+        # Ha itt 422 jön, az már nem ControlNet – logoljuk, de megyünk tovább CN próbával (ha kérték)
+        # print(f"[img2img plain] server error: {e}")
+        if not use_controlnet:
+            raise
+
+    # 2) ControlNet próbálkozás (csak ha kérted)
+    if not use_controlnet:
+        raise RuntimeError("Plain img2img failed and use_controlnet=False; cannot proceed.")
+
+    # CN unit építés – stabil mezőkkel
+    def _cn_unit(model_name: str, module: str):
+        return {
+            "enabled": True,
+            "input_image": init_b64,
+            "module": module,
+            "model": model_name,
+            "weight": 1.0,
+            "resize_mode": 1,
+            "low_vram": False,
+            "processor_res": 512,
+            "threshold_a": 100.0,
+            "threshold_b": 200.0,
+            "guidance_start": 0.0,
+            "guidance_end": 1.0,
+            "pixel_perfect": True, 
+        }
+
+    cnet_units = []
+    tried_models = []
+
+    if use_canny:
+        # env-ből jön a preferált név, majd fallback-ek
+        for name in [CONTROLNET_CANNY_MODEL, *CONTROLNET_CANNY_FALLBACKS]:
+            if name in tried_models:
+                continue
+            tried_models.append(name)
+            cnet_units = [_cn_unit(name, "canny")]
+            payload_cn = {
+                **payload_plain,
+                "alwayson_scripts": {"controlnet": {"args": cnet_units}}
+            }
+            try:
+                r = _post_json(f"{SD_API_URL}/sdapi/v1/img2img", payload_cn, timeout)
+                data = r.json()
+                if data.get("images"):
+                    img_bytes = _b64_to_bytes(data["images"][0])
+                    return _save_bytes_to_png(img_bytes, out_path)
+            except requests.HTTPError as e:
+                # próbáljuk a következő modellt
+                # print(f"[ControlNet canny '{name}'] server error: {e}")
+                continue
+
+    if use_depth:
+        # ha van depth modelled, add meg env-ben: CONTROLNET_DEPTH_MODEL
+        depth_model = os.getenv("CONTROLNET_DEPTH_MODEL", "control_sd15_depth")
+        cnet_units = [_cn_unit(depth_model, "depth")]
+        payload_cn = {**payload_plain, "alwayson_scripts": {"controlnet": {"args": cnet_units}}}
+        try:
+            r = _post_json(f"{SD_API_URL}/sdapi/v1/img2img", payload_cn, timeout)
+            data = r.json()
+            if data.get("images"):
+                img_bytes = _b64_to_bytes(data["images"][0])
+                return _save_bytes_to_png(img_bytes, out_path)
+        except requests.HTTPError as e:
+            # print(f"[ControlNet depth '{depth_model}'] server error: {e}")
+            pass
+
+    # Ha idáig jutottunk, sem a plain, sem a CN nem ment — dobjuk fel a legutóbbi hibát
+    raise RuntimeError("Maskless clean: plain img2img and ControlNet attempts failed. "
+                       "Check model names and ControlNet installation.")
 
