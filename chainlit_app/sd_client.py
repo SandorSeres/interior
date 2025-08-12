@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Optional, List, Tuple
 
 from PIL import Image
+import numpy as np
+import cv2
+from rembg import remove
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Beállítások
@@ -62,13 +65,15 @@ def _save_bytes_to_png(data: bytes, path: str | Path) -> str:
 # ──────────────────────────────────────────────────────────────────────────────
 def _try_remove_bg(img: Image.Image) -> Image.Image:
     """
-    Próbál háttér-eltávolítást (rembg), ha nincs telepítve, változatlanul visszaadja.
-    A visszatérési kép RGBA lesz.
+    Háttér eltávolítása rembg-gel. Mindenképp bytes-t adunk a remove()-nak,
+    és bytes-ból olvasunk vissza, így elkerülhető a PIL/Image vs bytes keveredés.
     """
     try:
-        from rembg import remove
-        out = remove(img)
-        return Image.open(io.BytesIO(out)).convert("RGBA")
+        buf = io.BytesIO()
+        img.convert("RGBA").save(buf, format="PNG")
+        input_bytes = buf.getvalue()             # <-- bytes
+        out_bytes = remove(input_bytes)          # <-- bytes a biztos
+        return Image.open(io.BytesIO(out_bytes)).convert("RGBA")
     except Exception:
         return img.convert("RGBA")
 
@@ -230,7 +235,7 @@ def remove_furniture_with_inpainting(
     # --- 2. kör: finom simítás ---
     payload2 = {
         "prompt": "empty room, clean walls and floor, windows, glass door, seamless baseboards, natural lighting, no objects",
-        "negative_prompt": "furniture, clutter, artifacts",
+        "negative_prompt": "books, book shelf, pillows, flowers, pots, paintings, furniture, sofa, chair, table, bed, lamp, standing lamp, cabinet, shelf, tv, rug, clutter, objects, artifacts, shadows,  
         "seed": -1,
         "sampler_name": "DPM++ 2M Karras",
         "steps": 22,
@@ -532,4 +537,75 @@ def clean_room_prompt_only(
     # Ha idáig jutottunk, sem a plain, sem a CN nem ment — dobjuk fel a legutóbbi hibát
     raise RuntimeError("Maskless clean: plain img2img and ControlNet attempts failed. "
                        "Check model names and ControlNet installation.")
+
+
+# --- sd_client.py (vagy külön mask_utils.py) ---
+
+def make_rembg_foreground_mask(
+    image_path: str,
+    out_mask_path: str,
+    threshold: float = 0.6,   # 0..1: min. előtér-valószínűség
+    dilate_px: int = 8,       # kontúr-növelés (kitöltés)
+    blur_px: int = 3,         # simítás
+) -> str:
+    """
+    REMBG-vel előtér (bútor) maszk készítése.
+    - remove() bemenet: bytes
+    - kimenetből az alfa csatornát vesszük (255 = előtér)
+    - küszöbölés + morfológia (dilate + blur)
+    """
+    from rembg import remove
+    import numpy as np
+    import cv2
+
+    # 1) Bemenet bytes-ként a remove-hoz
+    im = Image.open(image_path).convert("RGBA")
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    input_bytes = buf.getvalue()
+
+    out_bytes = remove(input_bytes)  # mindig bytes-szal dolgozunk
+    out_img = Image.open(io.BytesIO(out_bytes)).convert("RGBA")
+
+    # 2) Alfa → maszk
+    alpha = np.array(out_img.split()[-1])  # 0..255
+    thr = int(max(0.0, min(1.0, threshold)) * 255)
+    mask = (alpha >= thr).astype("uint8") * 255
+
+    # 3) Morfológia
+    if dilate_px and dilate_px > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
+        mask = cv2.dilate(mask, k, iterations=1)
+
+    if blur_px and blur_px > 0:
+        k = max(1, (blur_px // 2) * 2 + 1)
+        mask = cv2.GaussianBlur(mask, (k, k), 0)
+
+    # 4) Mentés
+    out_p = Path(out_mask_path)
+    _ensure_dir(out_p.parent)
+    cv2.imwrite(str(out_p), mask)
+    return str(out_p.resolve())
+
+
+def and_masks(
+    mask_a_path: str,  # pl. SAM maszk (255=eltávolítandó)
+    mask_b_path: str,  # pl. REMBG bútor-maszk (255=bútor)
+    out_path: str
+) -> str:
+    """Két 8-bit bináris maszk AND-je, méretet a mask_a-hoz igazítva."""
+    a = cv2.imread(mask_a_path, cv2.IMREAD_GRAYSCALE)
+    b = cv2.imread(mask_b_path, cv2.IMREAD_GRAYSCALE)
+    if a is None or b is None:
+        raise FileNotFoundError("Maszk olvasási hiba (A vagy B).")
+
+    if b.shape != a.shape:
+        b = cv2.resize(b, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST)
+
+    a = (a > 127).astype(np.uint8) * 255
+    b = (b > 127).astype(np.uint8) * 255
+    out = cv2.bitwise_and(a, b)
+    cv2.imwrite(out_path, out)
+    return str(Path(out_path).resolve())
+
 

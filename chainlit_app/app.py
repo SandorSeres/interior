@@ -29,6 +29,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 from uuid import uuid4
+# app.py tetején
+from hybrid_cleanup import make_diff_mask, merge_masks_and, hybrid_blend
+from sd_client import clean_room_prompt_only, refine_room_surfaces, compose_with_furniture
+from sd_client import make_rembg_foreground_mask, and_masks
 
 import chainlit as cl
 from chainlit import File
@@ -36,7 +40,16 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 # ---- Projekt modulok ---------------------------------------------------------
-from sd_client import generate_image, remove_furniture_with_inpainting
+from sd_client import (
+    generate_image,
+    remove_furniture_with_inpainting,
+    clean_room_prompt_only,
+    refine_room_surfaces,
+    compose_with_furniture,
+    make_rembg_foreground_mask,
+    and_masks,
+)
+from hybrid_cleanup import make_diff_mask, merge_masks_and, hybrid_blend
 from sam_segment import run_sam_segmentation
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -441,108 +454,181 @@ async def style_done(action: cl.Action) -> None:
     paths = get_paths()
     touch_ttl(paths)
 
+    # Kapcsoló: hibrid tisztítás (SAM+maskless összevetés)
+    USE_HYBRID_CLEANUP = os.getenv("ROOM_CLEAN_HYBRID", "1").lower() in ("1", "true", "yes", "on")
+
     if not data.get("style"):
         await cl.Message(content="⚠️ Nem választottál stílust. Kérlek jelölj ki legalább egyet!").send()
         return
 
-    # 1) Ellenőrizzük az input képet
+    # 1) Input ellenőrzés
     input_candidates = sorted(Path(paths["input_dir"]).glob("input.*"))
     if not input_candidates:
         await cl.Message(content="⚠️ Nem találom az input képet. Kérlek tölts fel egy szobaképet!").send()
         return
     input_path = input_candidates[0]
-    mask_path = Path(paths["mask_dir"]) / "mask.png"  # csak a maszkos ághoz kell
-    clean_path = Path(paths["input_dir"]) / "input_clean.png"
-    refined_path = Path(paths["input_dir"]) / "input_clean_refined.png"
 
-    # 2) Szobatisztítás kétféleképp
-    if USE_MASKLESS_CLEANUP:
-        # ── Maszk nélküli takarítás (img2img + negatív promptok + ControlNet, ha van) ──
-        await cl.Message(content="🧹 Maszk nélküli tisztítás (img2img, negatív promptok)...").send()
-        try:
-            from sd_client import clean_room_prompt_only
-            await asyncio.to_thread(
-                clean_room_prompt_only,
-                str(input_path),
-                str(clean_path),
-                denoising_strength=0.70,   # 0.65–0.80: erősebb tisztítás → több bútor tűnik el
-                use_controlnet=True,
-                use_canny=True,
-                use_depth=False,           # akkor kapcsold be, ha van depth modelled
-                keep_windows=True,
-                keep_doors=True,
-            )
-        except Exception as e:
-            await cl.Message(content=f"❌ Maszk nélküli tisztítás meghiúsult: {e}").send()
-            return
-    else:
-        # ── SAM + inpainting ──
-        await cl.Message(content="🔄 Bútor-eltávolítás és inpainting...").send()
-        try:
-            await asyncio.to_thread(
-                run_sam_segmentation,
-                image_path=str(input_path),
-                mask_output=str(mask_path),
-            )
-        except Exception as e:
-            await cl.Message(content=f"❌ Hiba a SAM futtatásakor: {e}").send()
-            return
+    # Session-útvonalak
+    mask_path            = Path(paths["mask_dir"])  / "mask_sam.png"
+    rembg_mask_path      = Path(paths["mask_dir"])  / "mask_rembg.png"
+    final_mask_path      = Path(paths["mask_dir"])  / "mask_final.png"          # SAM ∩ REMBG
+    hybrid_mask_path     = Path(paths["mask_dir"])  / "mask_hybrid.png"         # (SAM|final) ∩ diff
+    clean_sam_path       = Path(paths["input_dir"]) / "clean_sam.png"
+    clean_maskless_path  = Path(paths["input_dir"]) / "clean_maskless.png"
+    clean_hybrid_path    = Path(paths["input_dir"]) / "clean_hybrid.png"
+    refined_path         = Path(paths["input_dir"]) / "clean_refined.png"
 
-        try:
-            await cl.Message(content="🧽 Inpainting fut...").send()
-            await asyncio.to_thread(
-                remove_furniture_with_inpainting,
-                str(input_path),
-                str(mask_path),
-                str(clean_path),
-            )
-        except Exception as e:
-            await cl.Message(content=f"❌ Hiba az inpainting során: {e}").send()
-            return
-
-    data["clean_image"] = str(clean_path)
-    set_state(data)
-
-    # 3) Felületfinomítás (fal/ablak/padló kisimítása)
-    await cl.Message(content="🧼 Felületek finomítása...").send()
-    staged_base: Path = clean_path
+    # 2) SAM + REMBG + inpainting
+    sam_ok = False
     try:
-        from sd_client import refine_room_surfaces
+        await cl.Message(content="🧩 SAM maszk készítése...").send()
         await asyncio.to_thread(
-            refine_room_surfaces,
-            str(clean_path),
-            str(refined_path),
-            # steps=22, cfg_scale=5.5, denoising_strength=0.30  # finomhangolható
+            run_sam_segmentation,
+            image_path=str(input_path),
+            mask_output=str(mask_path),
         )
+
+        await cl.Message(content="🧠 REMBG bútor-maszk készítése...").send()
+        await asyncio.to_thread(
+            make_rembg_foreground_mask,
+            str(input_path),
+            str(rembg_mask_path),
+            0.6,     # threshold – ha kevés bútor kerül bele, vidd le 0.5-re
+            8,       # dilate_px
+            3,       # blur_px
+        )
+
+        # SAM ∩ REMBG → végső maszk (fehér = amit cserélünk)
+        await asyncio.to_thread(and_masks, str(mask_path), str(rembg_mask_path), str(final_mask_path))
+        await cl.Message(content="🔗 SAM ∩ REMBG maszk kész. Inpainting indul...").send()
+
+        await asyncio.to_thread(
+            remove_furniture_with_inpainting,
+            str(input_path),
+            str(final_mask_path),
+            str(clean_sam_path),
+        )
+        sam_ok = True
+    except Exception as e:
+        await cl.Message(content=f"⚠️ SAM+inpainting kihagyva: {e}").send()
+
+    # 3) Maszk nélküli tisztítás (img2img, ControlNet opcióval)
+    maskless_ok = False
+    try:
+        await cl.Message(content="🧹 Maszk nélküli tisztítás (img2img)...").send()
+        await asyncio.to_thread(
+            clean_room_prompt_only,
+            str(input_path),
+            str(clean_maskless_path),
+            # finomhangolható:
+            steps=30,
+            cfg_scale=6.0,
+            denoising_strength=0.78,   # ha marad bútor: 0.80–0.85
+            sampler_name="DPM++ 2M Karras",
+            keep_windows=True,
+            keep_doors=True,
+            use_controlnet=True,
+            use_canny=True,
+            use_depth=False,
+        )
+        maskless_ok = True
+    except Exception as e:
+        await cl.Message(content=f"⚠️ Maskless clean kihagyva: {e}").send()
+
+    # 4) Hibrid tisztítás (ha mindkettő sikerült)
+    final_clean_path: str | None = None
+    if USE_HYBRID_CLEANUP and sam_ok and maskless_ok:
+        try:
+            await cl.Message(content="🧬 Hibrid maszk és összefésülés...").send()
+            # Különbség-maszk az input és a maskless-clean között
+            await asyncio.to_thread(
+                make_diff_mask,
+                str(input_path),
+                str(clean_maskless_path),
+                str(Path(paths["mask_dir"]) / "diff_mask.png"),
+            )
+            diff_mask_path = Path(paths["mask_dir"]) / "diff_mask.png"
+
+            # (SAM ∩ REMBG) ∩ DIFF → hibrid maszk
+            await asyncio.to_thread(
+                merge_masks_and,
+                str(final_mask_path),
+                str(diff_mask_path),
+                str(hybrid_mask_path),
+            )
+
+            # Hibrid keverés: a diff által jelölt pixeleknél a maskless kép, különben az inpaintingelt
+            await asyncio.to_thread(
+                hybrid_blend,
+                str(clean_sam_path),         # alap (inpaintingelt)
+                str(clean_maskless_path),    # alternatíva
+                str(hybrid_mask_path),       # keverő maszk
+                str(clean_hybrid_path),      # kimenet
+            )
+            final_clean_path = str(clean_hybrid_path)
+        except Exception as e:
+            await cl.Message(content=f"⚠️ Hibrid összefésülés nem sikerült: {e}").send()
+
+    # 5) Fallback: ami sikerült, azt használjuk alapnak
+    if final_clean_path is None:
+        if maskless_ok:
+            final_clean_path = str(clean_maskless_path)
+        elif sam_ok:
+            final_clean_path = str(clean_sam_path)
+        else:
+            await cl.Message(content="❌ Nem sikerült szobatisztítást készíteni.").send()
+            return
+
+    # 6) Felületfinomítás (opcionális, kis denoise)
+    staged_base = Path(final_clean_path)
+    try:
+        await cl.Message(content="🪄 Felületfinomítás...").send()
+        await asyncio.to_thread(refine_room_surfaces, str(staged_base), str(refined_path))
         staged_base = refined_path
     except Exception as e:
-        await cl.Message(content=f"⚠️ Felületfinomítás kihagyva: {e}").send()
-        staged_base = clean_path  # fallback
+        await cl.Message(content=f"⚠️ Finomítás kihagyva: {e}").send()
 
-    # 4) Bútorok rákomponálása (ha vannak)
-    staged_path: Path = staged_base
+    # 7) Bútorok rákomponálása (ha adott a user)
+    staged_path = Path(staged_base)
     try:
-        from sd_client import compose_with_furniture
         if data.get("furnitures"):
             staged_path = Path(
                 compose_with_furniture(
                     base_image_path=str(staged_base),
                     furniture_paths=data["furnitures"],
-                    placements=None,      # ide adhatsz [(x,y,w,h), ...] listát, ha kell
-                    remove_bg=True,       # ha van rembg, levágja a hátteret
+                    placements=None,      # [(x,y,w,h), ...] ha később pozícionálsz
+                    remove_bg=True,       # rembg-vel vág
                     out_path=str(Path(paths["input_dir"]) / "staged.png"),
                 )
             )
             await cl.Message(content="🧩 A feltöltött bútorokat ráhelyeztem a szobára.").send()
     except Exception as e:
         await cl.Message(content=f"⚠️ Bútor-kompozit kihagyva: {e}").send()
-        staged_path = staged_base  # fallback
+        staged_path = Path(staged_base)  # fallback
+
+    # 8) Köztes állapotok a chaten (diagnosztika)
+    elements = [cl.Image(path=str(input_path), name="input", display="inline")]
+    if sam_ok:
+        elements += [
+            cl.Image(path=str(mask_path), name="mask_sam", display="inline"),
+            cl.Image(path=str(rembg_mask_path), name="mask_rembg", display="inline"),
+            cl.Image(path=str(final_mask_path), name="mask_final", display="inline"),
+            cl.Image(path=str(clean_sam_path), name="clean_sam", display="inline"),
+        ]
+    if maskless_ok:
+        elements += [cl.Image(path=str(clean_maskless_path), name="clean_maskless", display="inline")]
+    if USE_HYBRID_CLEANUP and sam_ok and maskless_ok:
+        elements += [
+            cl.Image(path=str(hybrid_mask_path), name="mask_hybrid", display="inline"),
+            cl.Image(path=str(clean_hybrid_path), name="clean_hybrid", display="inline"),
+        ]
+    elements += [cl.Image(path=str(staged_path), name="staged_base", display="inline")]
+    await cl.Message(content="🔍 Köztes képek:", elements=elements).send()
 
     await cl.Message(content="✅ Alapkép kész! Generálom a stílusvariációkat...").send()
 
-    # 5) Képgenerálás stílusonként – IMG2IMG a staged képpel
+    # 9) Stílusonkénti generálás – IMG2IMG a staged képpel
     results: List[cl.Image] = []
-
     have_furn_imgs = bool(data.get("furnitures"))
     base_for_gen = str(staged_path if have_furn_imgs else staged_base)
 
@@ -552,37 +638,31 @@ async def style_done(action: cl.Action) -> None:
         furn_names = [Path(p).name for p in data.get("furnitures", [])]
 
         if have_furn_imgs:
-            # ── Van rákomponált bútor: finom harmonizálás ──
+            # Van rákomponált bútor → harmonizálás
             denoise = 0.38
             prompt_hu = (
-                f"{data.get('room_type','').capitalize()} finom harmonizálása "
+                f"{(data.get('room_type','szoba') or 'szoba').capitalize()} finom harmonizálása "
                 f"{st} stílusban. Tartsd meg a már ráhelyezett bútorokat "
                 f"({', '.join(furn_names) or 'feltöltött bútorok'}), "
                 f"igazítsd össze a színeket/anyagokat: {data.get('colors','')}. "
                 f"Világítás: {data.get('needs','') or 'kiegyensúlyozott, természetes és kiegészítő fények'}."
             )
-            negative_en = (
-                "remove strange artifacts, no extra windows, no extra doors, "
-                "no over-smoothing, no text, no watermark"
-            )
+            negative_en = "strange artifacts, extra windows, extra doors, over-smoothing, text, watermark"
         else:
-            # ── Nincs bútor: teljes berendezés kérése ──
-            denoise = 0.68  # ha még mindig üres: 0.72–0.75
+            # Nincs feltöltött bútor → teljes berendezés kérése
+            denoise = 0.68  # ha üres marad: 0.72–0.75
             prompt_hu = (
                 f"Teljes berendezés {data.get('room_type','szoba')} számára "
                 f"{st} stílusban. Legyen kanapé/ágy (helyzettől függően), "
                 f"asztal/éjjeliszekrény, tároló (komód/szekrény/polc), "
                 f"szőnyeg, kiegészítők (lámpa, növény, fali dekor), "
                 f"kényelmes elrendezés és átjárhatóság. Preferált színek: {data.get('colors','')}. "
-                "Ne legyen túlzsúfolt!"
+                f"Ne legyen túlzsúfolt! "
                 f"Külön igények: {data.get('needs','') or 'praktikus tárolás és jó világítás'}."
             )
-            negative_en = (
-                "empty room, no furniture, extra windows, extra doors, "
-                "warped geometry, distorted walls, text, watermark"
-            )
 
-        # átláthatóság kedvéért megmutatjuk a HU promptot
+            negative_en = "empty room, clutter, messy, low quality, distorted walls, warped geometry, extra windows, extra doors, text, watermark, artifacts"
+
         await cl.Message(content=prompt_hu).send()
         prompt_en = await translate_to_en(prompt_hu)
 
@@ -605,7 +685,7 @@ async def style_done(action: cl.Action) -> None:
             await cl.Message(content=f"❌ Hiba a képgenerálásnál ({st}): {e}").send()
             continue
 
-    # 6) Eredmények és szavazás
+    # 10) Eredmények és szavazás
     if results:
         await cl.Message(content="🎨 Elkészültek a látványtervek!", elements=results).send()
         vote_actions = [cl.Action(name="style_vote", label=s, payload={"style": s}) for s in data["style"]]
