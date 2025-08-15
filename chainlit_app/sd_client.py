@@ -235,7 +235,7 @@ def remove_furniture_with_inpainting(
     # --- 2. kör: finom simítás ---
     payload2 = {
         "prompt": "empty room, clean walls and floor, windows, glass door, seamless baseboards, natural lighting, no objects",
-        "negative_prompt": "books, book shelf, pillows, flowers, pots, paintings, furniture, sofa, chair, table, bed, lamp, standing lamp, cabinet, shelf, tv, rug, clutter, objects, artifacts, shadows,  
+        "negative_prompt": "books, book shelf, pillows, flowers, pots, paintings, furniture, sofa, chair, table, bed, lamp, standing lamp, cabinet, shelf, tv, rug, clutter, objects, artifacts, shadows, reflections",
         "seed": -1,
         "sampler_name": "DPM++ 2M Karras",
         "steps": 22,

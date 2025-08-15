@@ -651,6 +651,7 @@ async def style_done(action: cl.Action) -> None:
         else:
             # Nincs feltöltött bútor → teljes berendezés kérése
             denoise = 0.68  # ha üres marad: 0.72–0.75
+            """
             prompt_hu = (
                 f"Teljes berendezés {data.get('room_type','szoba')} számára "
                 f"{st} stílusban. Legyen kanapé/ágy (helyzettől függően), "
@@ -660,7 +661,14 @@ async def style_done(action: cl.Action) -> None:
                 f"Ne legyen túlzsúfolt! "
                 f"Külön igények: {data.get('needs','') or 'praktikus tárolás és jó világítás'}."
             )
+            """
 
+            prompt_hu = (
+                f"Szoba újratervezése. Típus: {data.get('room_type','')}, "
+                f"Stílus: {st}, Színek: {data.get('colors','')}, "
+                f"Megtartandó: {data.get('keep_furniture','')}, Igények: {data.get('needs','')}. "
+                f"Használja a feltöltött bútorokat: {', '.join(furn_names)}."
+            )
             negative_en = "empty room, clutter, messy, low quality, distorted walls, warped geometry, extra windows, extra doors, text, watermark, artifacts"
 
         await cl.Message(content=prompt_hu).send()
