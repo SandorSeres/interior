@@ -11,11 +11,6 @@ Fő funkciók:
 - HU ➜ EN promptfordítás OpenAI-val (gpt-4o-mini)
 - Stable Diffusion txt2img session-outputs mappába
 - Stílusválasztás, szavazás, módosítási kör
-
-Megjegyzés:
-- A .files alatti feltöltéseket NEM mozgatjuk azonnal, mert a Chainlit UI
-  a feltöltés után még onnan szolgálja ki az előnézetet. Helyette másolunk,
-  és egy külön .files takarító törli a régi fájlokat TTL után.
 """
 
 from __future__ import annotations
@@ -29,11 +24,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 from uuid import uuid4
-# app.py tetején
-from hybrid_cleanup import make_diff_mask, merge_masks_and, hybrid_blend
-from sd_client import clean_room_prompt_only, refine_room_surfaces, compose_with_furniture
-from sd_client import make_rembg_foreground_mask, and_masks
+import traceback
 
+import cv2 as cv
+import numpy as np
+
+# Chainlit / env / OpenAI
 import chainlit as cl
 from chainlit import File
 from dotenv import load_dotenv
@@ -47,17 +43,30 @@ from sd_client import (
     refine_room_surfaces,
     compose_with_furniture,
     make_rembg_foreground_mask,
-    and_masks,
+    and_masks,   # <- kell az AND
+    or_masks,    # marad, ha később kellene
 )
-from hybrid_cleanup import make_diff_mask, merge_masks_and, hybrid_blend
-from sam_segment import run_sam_segmentation
+
+from sam_segment import run_sam_segmentation, SamSegConfig
+
+from hybrid_cleanup import (
+    make_diff_mask as hc_make_diff_mask,   # (orig, sd_inpaint, maskless, params, roi_mask_u8=None)
+    smart_hybrid_blend,                    # végső regionális kompozit (SD/LaMa/maskless)
+    HybridParams,
+    mask_iou,
+)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Konfiguráció és OpenAI kliens
+# ──────────────────────────────────────────────────────────────────────────────
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Konfiguráció és OpenAI kliens
 # ──────────────────────────────────────────────────────────────────────────────
 load_dotenv()
 USE_MASKLESS_CLEANUP = True
-#USE_MASKLESS_CLEANUP = os.getenv("ROOM_CLEAN_MASKLESS", "0").lower() in ("1","true","yes","on")
+# Maszk-kombináció mód: "and" (ajánlott) vagy "or"
+MASK_COMBINE_MODE = os.getenv("MASK_COMBINE_MODE", "and").strip().lower()  # "and" | "or"
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 if not OPENAI_API_KEY:
@@ -67,10 +76,14 @@ _oai_client = OpenAI()
 
 # Session mappák és TTL
 SESSION_TTL_SECONDS: int = 2 * 60 * 60  # 2 óra
-SESSIONS_ROOT: Path = Path("sessions")
+SESSIONS_ROOT: Path = Path(os.getenv("OUTPUT_DIR", "sessions")).resolve()
 
-# Debug (APP_DEBUG=true)
+# Debug / hibrid-kapcsolók env-ből
 DEBUG = os.getenv("APP_DEBUG", "false").lower() in ("1", "true", "yes", "on")
+FORCE_INPAINT_ONLY = os.getenv("FORCE_INPAINT_ONLY", "0").lower() in ("1", "true", "yes", "on")
+ALLOW_MASKLESS_INSIDE = os.getenv("ALLOW_MASKLESS_INSIDE", "0").lower() in ("1", "true", "yes", "on")
+DILATE_FURNITURE = int(os.getenv("DILATE_FURNITURE", "2"))
+
 BASE_DIR = Path(__file__).parent.resolve()
 DOTFILES_ROOT = BASE_DIR / ".files"  # Chainlit ide teszi a nyers feltöltéseket
 DOTFILES_TTL_SECONDS: int = SESSION_TTL_SECONDS  # ugyanaz a TTL
@@ -108,6 +121,20 @@ def _copy_preserve(src: Path, dst: Path) -> None:
     """
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(str(src), str(dst))
+
+def _abs_rel(*parts: str) -> Path:
+    """OUTPUT_DIR/SESSIONS_ROOT alá mutató abszolút elérési út."""
+    return SESSIONS_ROOT.joinpath(*parts)
+
+def add_file_if_exists(elements: List[cl.Image], rel_path: Path | str, name: str, display: str = "inline") -> None:
+    """
+    rel_path: SESSIONS_ROOT-ön belüli relatív út (pl. f"{sid}/mask/diff_mask.png")
+    Csak akkor adja az elemekhez, ha a fájl létezik.
+    """
+    rp = Path(rel_path)
+    p = rp if rp.is_absolute() else _abs_rel(str(rp))
+    if p.is_file():
+        elements.append(cl.Image(path=str(p), name=name, display=display))
 
 async def translate_to_en(text: str) -> str:
     """HU ➜ EN fordítás képgenerálási promptokhoz. Hiba esetén visszaadja a HU szöveget."""
@@ -454,7 +481,6 @@ async def style_done(action: cl.Action) -> None:
     paths = get_paths()
     touch_ttl(paths)
 
-    # Kapcsoló: hibrid tisztítás (SAM+maskless összevetés)
     USE_HYBRID_CLEANUP = os.getenv("ROOM_CLEAN_HYBRID", "1").lower() in ("1", "true", "yes", "on")
 
     if not data.get("style"):
@@ -472,7 +498,8 @@ async def style_done(action: cl.Action) -> None:
     mask_path            = Path(paths["mask_dir"])  / "mask_sam.png"
     rembg_mask_path      = Path(paths["mask_dir"])  / "mask_rembg.png"
     final_mask_path      = Path(paths["mask_dir"])  / "mask_final.png"          # SAM ∩ REMBG
-    hybrid_mask_path     = Path(paths["mask_dir"])  / "mask_hybrid.png"         # (SAM|final) ∩ diff
+    hybrid_mask_path     = Path(paths["mask_dir"])  / "mask_hybrid.png"         # (SAM∩REMBG) ∩ DIFF
+    diff_mask_path       = Path(paths["mask_dir"])  / "diff_mask.png"
     clean_sam_path       = Path(paths["input_dir"]) / "clean_sam.png"
     clean_maskless_path  = Path(paths["input_dir"]) / "clean_maskless.png"
     clean_hybrid_path    = Path(paths["input_dir"]) / "clean_hybrid.png"
@@ -482,11 +509,18 @@ async def style_done(action: cl.Action) -> None:
     sam_ok = False
     try:
         await cl.Message(content="🧩 SAM maszk készítése...").send()
-        await asyncio.to_thread(
-            run_sam_segmentation,
-            image_path=str(input_path),
-            mask_output=str(mask_path),
-        )
+        # Kép → maszk (np.uint8). Beolvassuk a képet és mentjük a maszkot.
+        def _run_sam_and_save(img_path: str, out_path: str) -> None:
+            img_bgr = cv.imread(img_path, cv.IMREAD_COLOR)
+            if img_bgr is None:
+                raise FileNotFoundError(f"Nem sikerült beolvasni: {img_path}")
+            cfg = SamSegConfig()
+            mask_u8 = run_sam_segmentation(img_bgr, cfg)  # 0/255
+            out_p = Path(out_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            cv.imwrite(str(out_p), mask_u8)
+
+        await asyncio.to_thread(_run_sam_and_save, str(input_path), str(mask_path))
 
         await cl.Message(content="🧠 REMBG bútor-maszk készítése...").send()
         await asyncio.to_thread(
@@ -498,9 +532,16 @@ async def style_done(action: cl.Action) -> None:
             3,       # blur_px
         )
 
-        # SAM ∩ REMBG → végső maszk (fehér = amit cserélünk)
-        await asyncio.to_thread(and_masks, str(mask_path), str(rembg_mask_path), str(final_mask_path))
-        await cl.Message(content="🔗 SAM ∩ REMBG maszk kész. Inpainting indul...").send()
+
+
+        # SAM ∩/∪ REMBG → végső maszk (fehér = amit cserélünk)
+        if MASK_COMBINE_MODE == "or":
+            await asyncio.to_thread(or_masks, str(mask_path), str(rembg_mask_path), str(final_mask_path))
+            await cl.Message(content="🔗 SAM ∪ REMBG maszk kész. Inpainting indul...").send()
+        else:
+            # Alap: metszet – általában megbízhatóbb az eltávolítandó bútorokra
+            await asyncio.to_thread(and_masks, str(mask_path), str(rembg_mask_path), str(final_mask_path))
+            await cl.Message(content="🔗 SAM ∩ REMBG maszk kész. Inpainting indul...").send()
 
         await asyncio.to_thread(
             remove_furniture_with_inpainting,
@@ -520,7 +561,6 @@ async def style_done(action: cl.Action) -> None:
             clean_room_prompt_only,
             str(input_path),
             str(clean_maskless_path),
-            # finomhangolható:
             steps=30,
             cfg_scale=6.0,
             denoising_strength=0.78,   # ha marad bútor: 0.80–0.85
@@ -540,34 +580,70 @@ async def style_done(action: cl.Action) -> None:
     if USE_HYBRID_CLEANUP and sam_ok and maskless_ok:
         try:
             await cl.Message(content="🧬 Hibrid maszk és összefésülés...").send()
-            # Különbség-maszk az input és a maskless-clean között
-            await asyncio.to_thread(
-                make_diff_mask,
-                str(input_path),
-                str(clean_maskless_path),
-                str(Path(paths["mask_dir"]) / "diff_mask.png"),
-            )
-            diff_mask_path = Path(paths["mask_dir"]) / "diff_mask.png"
 
-            # (SAM ∩ REMBG) ∩ DIFF → hibrid maszk
+            # Diff-maszk: CSAK a bútor-maszkon belül (stabilabb)
+            def _make_and_save_diff(orig_p: str, sd_p: str, maskless_p: str, roi_p: str, out_p: str) -> None:
+                ob = cv.imread(orig_p, cv.IMREAD_COLOR)
+                sb = cv.imread(sd_p, cv.IMREAD_COLOR)
+                mb = cv.imread(maskless_p, cv.IMREAD_COLOR)
+                roi = cv.imread(roi_p, cv.IMREAD_GRAYSCALE)
+                hp = HybridParams()  # csak defaultok a diffhez
+                diff = hc_make_diff_mask(ob, sb, mb, hp, roi_mask_u8=roi)  # {0,255}
+                Path(out_p).parent.mkdir(parents=True, exist_ok=True
+                                         )
+                cv.imwrite(out_p, diff)
+
             await asyncio.to_thread(
-                merge_masks_and,
+                _make_and_save_diff,
+                str(input_path),
+                str(clean_sam_path),
+                str(clean_maskless_path),
                 str(final_mask_path),
                 str(diff_mask_path),
-                str(hybrid_mask_path),
             )
 
-            # Hibrid keverés: a diff által jelölt pixeleknél a maskless kép, különben az inpaintingelt
+            # (SAM ∩ REMBG) ∩ DIFF → hibrid maszk
+            def _and_masks(a_path: str, b_path: str, out_path: str) -> None:
+                a = cv.imread(a_path, cv.IMREAD_GRAYSCALE)
+                b = cv.imread(b_path, cv.IMREAD_GRAYSCALE)
+                if a is None or b is None:
+                    raise FileNotFoundError("Maszk olvasási hiba (hibrid AND).")
+                if b.shape != a.shape:
+                    b = cv.resize(b, (a.shape[1], a.shape[0]), interpolation=cv.INTER_NEAREST)
+                out = cv.bitwise_and((a > 127).astype(np.uint8) * 255, (b > 127).astype(np.uint8) * 255)
+                cv.imwrite(out_path, out)
+
+            await asyncio.to_thread(_and_masks, str(final_mask_path), str(diff_mask_path), str(hybrid_mask_path))
+
+            # Végső kompozit: smart_hybrid_blend
+            def _blend_and_save(orig_p: str, sd_p: str, maskless_p: str, fmask_p: str, out_p: str, debug: bool) -> None:
+                ob = cv.imread(orig_p, cv.IMREAD_COLOR)
+                sb = cv.imread(sd_p, cv.IMREAD_COLOR)
+                mb = cv.imread(maskless_p, cv.IMREAD_COLOR)
+                fm = cv.imread(fmask_p, cv.IMREAD_GRAYSCALE)
+                hp = HybridParams(
+                    debug_dir=str(Path(paths["base"]) / "outputs" / "debug" / "hybrid") if debug else None,
+                    force_inpaint_only=FORCE_INPAINT_ONLY,
+                    allow_maskless_inside=ALLOW_MASKLESS_INSIDE,
+                    dilate_furniture=DILATE_FURNITURE,
+                )
+                out = smart_hybrid_blend(ob, sb, mb, fm, params=hp.__dict__)
+                cv.imwrite(out_p, out)
+
             await asyncio.to_thread(
-                hybrid_blend,
-                str(clean_sam_path),         # alap (inpaintingelt)
-                str(clean_maskless_path),    # alternatíva
-                str(hybrid_mask_path),       # keverő maszk
-                str(clean_hybrid_path),      # kimenet
+                _blend_and_save,
+                str(input_path),
+                str(clean_sam_path),
+                str(clean_maskless_path),
+                str(hybrid_mask_path),
+                str(clean_hybrid_path),
+                DEBUG,
             )
             final_clean_path = str(clean_hybrid_path)
         except Exception as e:
-            await cl.Message(content=f"⚠️ Hibrid összefésülés nem sikerült: {e}").send()
+            tb = traceback.format_exc()
+            await cl.Message(content=f"⚠️ Hibrid összefésülés nem sikerült:\n{e}\n\nRészletek:\n{tb}").send()
+            print("⚠️ Hibrid összefésülés traceback:\n", tb)
 
     # 5) Fallback: ami sikerült, azt használjuk alapnak
     if final_clean_path is None:
@@ -606,24 +682,28 @@ async def style_done(action: cl.Action) -> None:
         await cl.Message(content=f"⚠️ Bútor-kompozit kihagyva: {e}").send()
         staged_path = Path(staged_base)  # fallback
 
-    # 8) Köztes állapotok a chaten (diagnosztika)
-    elements = [cl.Image(path=str(input_path), name="input", display="inline")]
+    # 8) Köztes állapotok a chaten (diagnosztika) – csak létező fájlokat küldünk
+    elements: List[cl.Image] = []
+    add_file_if_exists(elements, f"{data['sid']}/input/{Path(input_path).name}", "input")
+
     if sam_ok:
-        elements += [
-            cl.Image(path=str(mask_path), name="mask_sam", display="inline"),
-            cl.Image(path=str(rembg_mask_path), name="mask_rembg", display="inline"),
-            cl.Image(path=str(final_mask_path), name="mask_final", display="inline"),
-            cl.Image(path=str(clean_sam_path), name="clean_sam", display="inline"),
-        ]
+        add_file_if_exists(elements, f"{data['sid']}/mask/{mask_path.name}", "mask_sam")
+        add_file_if_exists(elements, f"{data['sid']}/mask/{rembg_mask_path.name}", "mask_rembg")
+        add_file_if_exists(elements, f"{data['sid']}/mask/{final_mask_path.name}", "mask_final")
+        add_file_if_exists(elements, f"{data['sid']}/input/{clean_sam_path.name}", "clean_sam")
+
     if maskless_ok:
-        elements += [cl.Image(path=str(clean_maskless_path), name="clean_maskless", display="inline")]
+        add_file_if_exists(elements, f"{data['sid']}/input/{clean_maskless_path.name}", "clean_maskless")
+
     if USE_HYBRID_CLEANUP and sam_ok and maskless_ok:
-        elements += [
-            cl.Image(path=str(hybrid_mask_path), name="mask_hybrid", display="inline"),
-            cl.Image(path=str(clean_hybrid_path), name="clean_hybrid", display="inline"),
-        ]
-    elements += [cl.Image(path=str(staged_path), name="staged_base", display="inline")]
-    await cl.Message(content="🔍 Köztes képek:", elements=elements).send()
+        add_file_if_exists(elements, f"{data['sid']}/mask/{diff_mask_path.name}", "diff_mask")
+        add_file_if_exists(elements, f"{data['sid']}/mask/{hybrid_mask_path.name}", "mask_hybrid")
+        add_file_if_exists(elements, f"{data['sid']}/input/{clean_hybrid_path.name}", "clean_hybrid")
+
+    add_file_if_exists(elements, f"{data['sid']}/input/{Path(staged_path).name}", "staged_base")
+
+    if elements:
+        await cl.Message(content="🔍 Köztes képek:", elements=elements).send()
 
     await cl.Message(content="✅ Alapkép kész! Generálom a stílusvariációkat...").send()
 
@@ -642,49 +722,75 @@ async def style_done(action: cl.Action) -> None:
             denoise = 0.38
             prompt_hu = (
                 f"{(data.get('room_type','szoba') or 'szoba').capitalize()} finom harmonizálása "
-                f"{st} stílusban. Tartsd meg a már ráhelyezett bútorokat "
-                f"({', '.join(furn_names) or 'feltöltött bútorok'}), "
-                f"igazítsd össze a színeket/anyagokat: {data.get('colors','')}. "
-                f"Világítás: {data.get('needs','') or 'kiegyensúlyozott, természetes és kiegészítő fények'}."
+                f"{st} stílusban. "
+                f"Tartsd meg a már ráhelyezett bútorokat "
+                f"({', '.join(furn_names) or 'feltöltött bútorok'}). "
+                f"Harmonizáld a színeket és anyagokat: {data.get('colors','')}. "
+                f"Legyen letisztult, rendezett, minimalista összhatás, "
+                f"kiegyensúlyozott természetes és kiegészítő fényekkel. "
+                f"Minden bútordarabból csak egy szerepeljen, ne legyenek duplikációk."
             )
-            negative_en = "strange artifacts, extra windows, extra doors, over-smoothing, text, watermark"
+            # Pozitív prompt bővítve (másik repo alapján)
+            prompt_base = (
+                "Raw photo, interior design, studio quality, ambient lighting, "
+                "perfect window, volumetric lighting, textiles pillows, "
+                f"{st} style"
+            )
         else:
             # Nincs feltöltött bútor → teljes berendezés kérése
             denoise = 0.68  # ha üres marad: 0.72–0.75
-            """
             prompt_hu = (
-                f"Teljes berendezés {data.get('room_type','szoba')} számára "
-                f"{st} stílusban. Legyen kanapé/ágy (helyzettől függően), "
-                f"asztal/éjjeliszekrény, tároló (komód/szekrény/polc), "
-                f"szőnyeg, kiegészítők (lámpa, növény, fali dekor), "
-                f"kényelmes elrendezés és átjárhatóság. Preferált színek: {data.get('colors','')}. "
-                f"Ne legyen túlzsúfolt! "
-                f"Külön igények: {data.get('needs','') or 'praktikus tárolás és jó világítás'}."
+                f"Minimalista és letisztult szoba újratervezése. "
+                f"Típus: {data.get('room_type','')}, "
+                f"Stílus: {st}, "
+                f"Színek: {data.get('colors','')}. "
+                f"Nyitott tér, kevés dekoráció, elegáns és rendezett elrendezés, "
+                f"lágy természetes fény. "
+                f"Minden bútordarabból csak egy szerepeljen, ne legyenek ismétlődések."
             )
-            """
-
-            prompt_hu = (
-                f"Szoba újratervezése. Típus: {data.get('room_type','')}, "
-                f"Stílus: {st}, Színek: {data.get('colors','')}, "
-                f"Megtartandó: {data.get('keep_furniture','')}, Igények: {data.get('needs','')}. "
-                f"Használja a feltöltött bútorokat: {', '.join(furn_names)}."
+            prompt_base = (
+                "Raw photo, minimalistic interior design, studio quality, "
+                "ambient natural light, elegant clean composition, "
+                "volumetric lighting, single sofa, single table, "
+                f"{st} style"
             )
-            negative_en = "empty room, clutter, messy, low quality, distorted walls, warped geometry, extra windows, extra doors, text, watermark, artifacts"
 
+        # Negatív prompt összevont (mi + másik repo)
+        negative_en = """
+        clutter, crowded, messy, too many pillows, excessive decorations, ornate, baroque,
+        overdetailed, busy, unrealistic furniture, tacky, kitsch, chaotic,
+        low quality, distorted walls, warped geometry, extra windows, extra doors,
+        duplicate furniture, repeated chairs, multiple sofas, extra tables, cloned objects,
+        ghost furniture, overlapping furniture, text, watermark, artifacts,
+        (multiple outlets:1.9), (multiple tv screens:1.9), 2 tables, lamps, lightbulb,
+        (plants:1.6), bad-hands-5, ng_deepnegative_v1_75t, EasyNegative,
+        bad_prompt_version2, bad-artist-anime, bad-artist,
+        bad-image-v2-39000, verybadimagenegative_v1.3,
+        worst quality, jpeg artifacts, ugly, duplicate, morbid, mutilated,
+        extra fingers, mutated hands, poorly drawn hands, poorly drawn face,
+        mutation, deformed, blurry, dehydrated, bad anatomy,
+        bad proportions, extra limbs, fused fingers, too many fingers, long neck
+        """
+
+        # Üzenetek a frontend felé
         await cl.Message(content=prompt_hu).send()
         prompt_en = await translate_to_en(prompt_hu)
+        final_prompt = f"{prompt_base}. {prompt_en}"
+
+        await cl.Message(content=f"👉 {final_prompt}").send()
+        await cl.Message(content=f"🚫 {negative_en}").send()
 
         try:
             out_path = await asyncio.to_thread(
                 generate_image,
-                prompt_en,
+                final_prompt,
                 st,
                 str(paths["out_dir"]),
                 init_image_path=base_for_gen,
                 denoising_strength=denoise,
                 sampler_name="DPM++ 2M Karras",
-                steps=30,
-                cfg_scale=6.5,
+                steps=32,
+                cfg_scale=7.0,
                 negative_prompt=negative_en,
             )
             await cl.Message(content=f"✅ Kész: {st}").send()

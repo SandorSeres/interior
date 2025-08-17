@@ -9,7 +9,7 @@ openai
 python-dotenv
 
 numpy<2
-onnxruntime==1.16.3
+onnxruntime==1.18.1
 rembg==2.0.59
 opencv-python-headless==4.10.0.84
 Pillow>=10.3,<11
