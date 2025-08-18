@@ -2,7 +2,10 @@ chainlit
 requests
 pillow
 opencv-python-headless
-torch       # ha még nincs fent
+transformers>=4.41
+accelerate>=0.30
+safetensors
+torch  # (a megfelelő CUDA build a környezetedhez)
 torchvision
 segment-anything @ git+https://github.com/facebookresearch/segment-anything.git
 openai
@@ -13,3 +16,7 @@ onnxruntime==1.18.1
 rembg==2.0.59
 opencv-python-headless==4.10.0.84
 Pillow>=10.3,<11
+
+# --- csak Diffusers backendhez (ha használod) ---
+diffusers>=0.30
+

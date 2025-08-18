@@ -1,23 +1,41 @@
 version: "3.8"
 
+# ──────────────────────────────────────────────────────────────────────────────
+# PROFILOK:
+#   - GPU: docker compose --profile gpu up -d
+#   - CPU: docker compose --profile cpu up -d
+# Csak az egyik profilt indítsd el egyszerre!
+# ──────────────────────────────────────────────────────────────────────────────
+
 services:
+  # =========================
+  # SD WebUI – GPU profil
+  # =========================
   stable-diffusion-webui:
+    profiles: ["gpu"]
     build: ./automatic1111
     container_name: stable-diffusion-webui
     ports:
       - "7860:7860"
     shm_size: "8gb"   # SDXL-hez hasznos
     volumes:
-      # HuggingFace cache a hoston (nem kötelező, de jó)
+      # HuggingFace cache (hoston tartjuk)
       - ./models:/models
-      # SD modellek (A1111 által használt mappa)
+      # A1111 model mappák
       - ./sd_models:/stable-diffusion-webui/models
       - ./sd_models/VAE:/stable-diffusion-webui/models/VAE
-      # ControlNet modellek
+      # ControlNet modellek (canny + inpaint ide is tehető)
       - ./sd_models/ControlNet:/stable-diffusion-webui/extensions/sd-webui-controlnet/models
       # Kimenetek
       - ./sd_outputs:/stable-diffusion-webui/outputs
-    runtime: nvidia    # CPU-hoz ezt és az NVIDIA_* env-eket vedd ki
+    # GPU engedélyezése
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
@@ -25,20 +43,19 @@ services:
 
       # ── Automatikus modell-letöltés (bootstrap_models.py) ───────────────────
       - AUTO_DOWNLOAD=1
-      - HF_TOKEN=${HF_TOKEN:-}   # ha a repo kéri (SDXL-hez általában igen)
+      - HF_TOKEN=${HF_TOKEN:-}
       # SDXL base
       - SD_REPO=${SD_REPO:-stabilityai/stable-diffusion-xl-base-1.0}
       - SD_FILE=${SD_FILE:-sd_xl_base_1.0.safetensors}
       # SDXL VAE
       - VAE_REPO=${VAE_REPO:-madebyollin/sdxl-vae-fp16-fix}
       - VAE_FILE=${VAE_FILE:-sdxl_vae.safetensors}
-      # ControlNet canny
+      # ControlNet canny (bootstrap minta)
       - CN_CANNY_REPO=${CN_CANNY_REPO:-lllyasviel/ControlNet-v1-1}
       - CN_CANNY_FILE=${CN_CANNY_FILE:-control_v11p_sd15_canny.pth}
 
       # ── A1111 indítási argok ────────────────────────────────────────────────
-      # --ckpt -> a bootstrap pontosan ilyen néven teszi a fájlt a helyére,
-      # így az első indulásnál is be fog tudni töltődni.
+      # GPU-hoz xformers és CUDA optimalizálások:
       - COMMANDLINE_ARGS=--xformers --api --listen --enable-insecure-extension-access --cors-allow-origins=* --medvram --opt-sdp-no-mem-attention --opt-sub-quad-attention --opt-channelslast --skip-torch-cuda-test --ckpt sd_xl_base_1.0.safetensors
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:7860/sdapi/v1/sd-models >/dev/null"]
@@ -49,7 +66,48 @@ services:
       - sdnet
     restart: unless-stopped
 
+  # =========================
+  # SD WebUI – CPU profil
+  # =========================
+  stable-diffusion-webui-cpu:
+    profiles: ["cpu"]
+    build: ./automatic1111
+    container_name: stable-diffusion-webui
+    ports:
+      - "7860:7860"
+    shm_size: "8gb"
+    volumes:
+      - ./models:/models
+      - ./sd_models:/stable-diffusion-webui/models
+      - ./sd_models/VAE:/stable-diffusion-webui/models/VAE
+      - ./sd_models/ControlNet:/stable-diffusion-webui/extensions/sd-webui-controlnet/models
+      - ./sd_outputs:/stable-diffusion-webui/outputs
+    # CPU: nincs GPU-foglalás, nincs NVIDIA env
+    environment:
+      - AUTO_DOWNLOAD=1
+      - HF_TOKEN=${HF_TOKEN:-}
+      - SD_REPO=${SD_REPO:-stabilityai/stable-diffusion-xl-base-1.0}
+      - SD_FILE=${SD_FILE:-sd_xl_base_1.0.safetensors}
+      - VAE_REPO=${VAE_REPO:-madebyollin/sdxl-vae-fp16-fix}
+      - VAE_FILE=${VAE_FILE:-sdxl_vae.safetensors}
+      - CN_CANNY_REPO=${CN_CANNY_REPO:-lllyasviel/ControlNet-v1-1}
+      - CN_CANNY_FILE=${CN_CANNY_FILE:-control_v11p_sd15_canny.pth}
+      # CPU-barát induló argok (nincs xformers, no-half kerülendő CPU-n):
+      - COMMANDLINE_ARGS=--api --listen --enable-insecure-extension-access --cors-allow-origins=* --no-half --precision full --ckpt sd_xl_base_1.0.safetensors
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:7860/sdapi/v1/sd-models >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks:
+      - sdnet
+    restart: unless-stopped
+
+  # =========================
+  # Chainlit – GPU profil (SD GPU mellé)
+  # =========================
   chainlit:
+    profiles: ["gpu"]
     build: ./chainlit_app
     container_name: chainlit
     working_dir: /app
@@ -60,13 +118,15 @@ services:
     environment:
       # --- App / API ---
       - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - HF_TOKEN=${HF_TOKEN:-}
       - SD_API_URL=http://stable-diffusion-webui:7860
       - OUTPUT_DIR=/app/sessions
       - IMG_MAX_SIDE=1280
       - APP_DEBUG=${APP_DEBUG:-false}
       - ROOM_CLEAN_HYBRID=1
-      # --- (Opcionális) SD modell váltása API-n át; a *title*-t add meg hash-sel! ---
-      # Példa: SD_MODEL=sd_xl_base_1.0.safetensors [3f4a1c1f6a]
+      - INPAINT_BACKEND=a1111
+      - MASK_COMBINE_MODE=or 
+      # --- SD modell (opcionális, A1111 options API-val) ---
       - SD_MODEL=${SD_MODEL:-}
       # --- SAM / DINO ---
       - SAM_CHECKPOINT=/app/models/sam/sam_vit_l_0b3195.pth
@@ -74,17 +134,65 @@ services:
       - USE_DINO_SAM=1
       - GROUNDING_DINO_CONFIG=/app/models/dino/GroundingDINO_SwinT_OGC.py
       - GROUNDING_DINO_WEIGHTS=/app/models/dino/groundingdino_swint_ogc.pth
-      # --- ControlNet ---
+      # --- ControlNet nevek (kliens oldali) ---
       - CONTROLNET_CANNY_MODEL=control_v11p_sd15_canny
       - CONTROLNET_DEPTH_MODEL=control_sd15_depth
       - SD_TIMEOUT=240
-      # --- LaMa (ha használod a hibridben) ---
+      # --- LaMa (hybrid modulhoz) ---
       - LAMA_ENABLED=1
       - LAMA_MODEL_DIR=/app/models/lama
-      # --- GPU elrejtése a Chainlit konténerben (nem kell GPU ide) ---
+      # --- GPU elrejtése a Chainlit konténerben (ne keressen CUDA-t) ---
       - CUDA_VISIBLE_DEVICES=
     depends_on:
       stable-diffusion-webui:
+        condition: service_healthy
+    networks:
+      - sdnet
+    command: >
+      sh -c "
+        pip install --upgrade pip &&
+        pip install -r requirements.txt || pip install chainlit requests openai pillow numpy opencv-python python-dotenv rembg &&
+        chainlit run app.py --host 0.0.0.0 --port 8000
+      "
+    restart: unless-stopped
+
+  # =========================
+  # Chainlit – CPU profil (SD CPU mellé)
+  # =========================
+  chainlit-cpu:
+    profiles: ["cpu"]
+    build: ./chainlit_app
+    container_name: chainlit
+    working_dir: /app
+    volumes:
+      - ./chainlit_app:/app
+    ports:
+      - "8000:8000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - SD_API_URL=http://stable-diffusion-webui:7860
+      - OUTPUT_DIR=/app/sessions
+      - IMG_MAX_SIDE=1280
+      - APP_DEBUG=${APP_DEBUG:-false}
+      - ROOM_CLEAN_HYBRID=1
+      - MASK_COMBINE_MODE=or 
+      # CPU eset: diffusers inpaint javasolt (A1111 CPU nagyon lassú)
+      - INPAINT_BACKEND=diffusers
+      - SD_MODEL=${SD_MODEL:-}
+      - SAM_CHECKPOINT=/app/models/sam/sam_vit_l_0b3195.pth
+      - SAM_VARIANT=vit_l
+      - USE_DINO_SAM=1
+      - GROUNDING_DINO_CONFIG=/app/models/dino/GroundingDINO_SwinT_OGC.py
+      - GROUNDING_DINO_WEIGHTS=/app/models/dino/groundingdino_swint_ogc.pth
+      - CONTROLNET_CANNY_MODEL=control_v11p_sd15_canny
+      - CONTROLNET_DEPTH_MODEL=control_sd15_depth
+      - SD_TIMEOUT=240
+      - LAMA_ENABLED=1
+      - LAMA_MODEL_DIR=/app/models/lama
+      - CUDA_VISIBLE_DEVICES=
+    depends_on:
+      stable-diffusion-webui-cpu:
         condition: service_healthy
     networks:
       - sdnet

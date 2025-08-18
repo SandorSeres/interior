@@ -41,6 +41,15 @@ if [ ! -f "$CN_DIR/control_sd15_canny.pth" ]; then
   wget -O "$CN_DIR/control_sd15_canny.pth" \
     https://huggingface.co/lllyasviel/ControlNet/resolve/main/models/control_sd15_canny.pth
 fi
+# 5/b. ControlNet Inpaint modell letöltése
+CN_DIR="automatic1111/models/ControlNet"
+mkdir -p "$CN_DIR"
+if [ ! -f "$CN_DIR/control_v11p_sd15_inpaint.pth" ]; then
+  echo "⬇️ Letöltés: ControlNet Inpaint modell"
+  wget --header="Authorization: Bearer $HF_TOKEN" \
+    -O "$CN_DIR/control_v11p_sd15_inpaint.pth" \
+    https://huggingface.co/lllyasviel/ControlNet-v1-1/resolve/main/control_v11p_sd15_inpaint.pth
+fi
 
 # 6. Docker image build
 echo "🐳 Docker image-ek építése..."

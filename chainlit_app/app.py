@@ -35,6 +35,8 @@ from chainlit import File
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from inpaint_factory import run_inpaint
+
 # ---- Projekt modulok ---------------------------------------------------------
 from sd_client import (
     generate_image,
@@ -543,12 +545,17 @@ async def style_done(action: cl.Action) -> None:
             await asyncio.to_thread(and_masks, str(mask_path), str(rembg_mask_path), str(final_mask_path))
             await cl.Message(content="🔗 SAM ∩ REMBG maszk kész. Inpainting indul...").send()
 
+
         await asyncio.to_thread(
-            remove_furniture_with_inpainting,
+            run_inpaint,
             str(input_path),
             str(final_mask_path),
+            # prompt, negative, out_path (az interface egységes)
+            "empty room, clean walls and floor, windows and doors intact, straight lines, realistic lighting",
+            "furniture, clutter, people, text, watermark, artifacts, multiple sofas, duplicate furniture",
             str(clean_sam_path),
         )
+
         sam_ok = True
     except Exception as e:
         await cl.Message(content=f"⚠️ SAM+inpainting kihagyva: {e}").send()
@@ -782,16 +789,12 @@ async def style_done(action: cl.Action) -> None:
 
         try:
             out_path = await asyncio.to_thread(
-                generate_image,
+                run_inpaint,
+                base_for_gen,       # init_image
+                mask_path,          # mask_image
                 final_prompt,
-                st,
-                str(paths["out_dir"]),
-                init_image_path=base_for_gen,
-                denoising_strength=denoise,
-                sampler_name="DPM++ 2M Karras",
-                steps=32,
-                cfg_scale=7.0,
-                negative_prompt=negative_en,
+                negative_en,
+                str(paths["out_dir"] / f"{st}.png")
             )
             await cl.Message(content=f"✅ Kész: {st}").send()
             results.append(cl.Image(name=Path(out_path).name, path=str(out_path), display="inline"))
